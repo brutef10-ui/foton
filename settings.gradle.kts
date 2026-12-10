@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Foton"
-include(":app", ":whisper", ":llama")
+include(":app", ":llama")

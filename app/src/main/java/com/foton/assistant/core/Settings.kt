@@ -15,8 +15,6 @@ enum class OverlayCorner(val title: String) {
 
 /** Вид модели: где лежит и как проверить, что файл — та самая модель. */
 enum class ModelKind(val magic: ByteArray) {
-    /** ggml-файл whisper.cpp: GGML_FILE_MAGIC 0x67676d6c, little-endian. */
-    WHISPER(byteArrayOf(0x6c, 0x6d, 0x67, 0x67)),
     /** GGUF llama.cpp. */
     LLM(byteArrayOf(0x47, 0x47, 0x55, 0x46)),
 }
@@ -28,15 +26,6 @@ interface ModelChoice {
     val approxBytes: Long
     val url: String
     val kind: ModelKind
-}
-
-enum class WhisperModelChoice(override val title: String, override val fileName: String, override val approxBytes: Long) : ModelChoice {
-    SMALL_Q8("Whisper small, сжатая Q8 (≈265 МБ) — быстрее", "ggml-small-q8_0.bin", 264_464_607L),
-    SMALL_F16("Whisper small, полная (≈488 МБ)", "ggml-small.bin", 487_601_967L),
-    ;
-
-    override val url: String get() = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$fileName"
-    override val kind: ModelKind get() = ModelKind.WHISPER
 }
 
 enum class LlmModelChoice(
@@ -61,17 +50,10 @@ data class FotonSettings(
     /** Положение после перетаскивания, -1 = по углу. */
     val overlayX: Int = -1,
     val overlayY: Int = -1,
-    val whisperModel: WhisperModelChoice = WhisperModelChoice.SMALL_Q8,
-    val whisperThreads: Int = 4,
-    val whisperFastMode: Boolean = false,
     val llmModel: LlmModelChoice = LlmModelChoice.QWEN3_8B,
     /** Потоки генерации (по одному токену) и обработки промпта. */
     val llmThreads: Int = 4,
     val llmBatchThreads: Int = 8,
-    /** Пауза тишины, после которой фраза считается законченной. */
-    val endOfSpeechMs: Int = 800,
-    /** Чувствительность микрофона: 0 — низкая, 1 — средняя, 2 — высокая. */
-    val micSensitivity: Int = 1,
     val setupDone: Boolean = false,
 )
 
@@ -97,14 +79,9 @@ class Settings(context: Context) {
             overlayCorner = enumOr(prefs.getString("overlayCorner", null), d.overlayCorner),
             overlayX = prefs.getInt("overlayX", d.overlayX),
             overlayY = prefs.getInt("overlayY", d.overlayY),
-            whisperModel = enumOr(prefs.getString("whisperModel", null), d.whisperModel),
-            whisperThreads = prefs.getInt("whisperThreads", d.whisperThreads),
-            whisperFastMode = prefs.getBoolean("whisperFastMode", d.whisperFastMode),
             llmModel = enumOr(prefs.getString("llmModel", null), d.llmModel),
             llmThreads = prefs.getInt("llmThreads", d.llmThreads),
             llmBatchThreads = prefs.getInt("llmBatchThreads", d.llmBatchThreads),
-            endOfSpeechMs = prefs.getInt("endOfSpeechMs", d.endOfSpeechMs),
-            micSensitivity = prefs.getInt("micSensitivity", d.micSensitivity),
             setupDone = prefs.getBoolean("setupDone", d.setupDone),
         )
     }
@@ -117,14 +94,9 @@ class Settings(context: Context) {
             .putString("overlayCorner", s.overlayCorner.name)
             .putInt("overlayX", s.overlayX)
             .putInt("overlayY", s.overlayY)
-            .putString("whisperModel", s.whisperModel.name)
-            .putInt("whisperThreads", s.whisperThreads)
-            .putBoolean("whisperFastMode", s.whisperFastMode)
             .putString("llmModel", s.llmModel.name)
             .putInt("llmThreads", s.llmThreads)
             .putInt("llmBatchThreads", s.llmBatchThreads)
-            .putInt("endOfSpeechMs", s.endOfSpeechMs)
-            .putInt("micSensitivity", s.micSensitivity)
             .putBoolean("setupDone", s.setupDone)
             .apply()
     }

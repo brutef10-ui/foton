@@ -11,20 +11,16 @@ import com.foton.assistant.agent.OpenAppInfoTool
 import com.foton.assistant.agent.OpenAppTool
 import com.foton.assistant.agent.OpenSettingsTool
 import com.foton.assistant.agent.ToolRegistry
-import com.foton.assistant.audio.AudioCapture
-import com.foton.assistant.audio.UtteranceSegmenter
-import com.foton.assistant.audio.VoiceAnalyzer
+import com.foton.assistant.core.FotonSettings
 import com.foton.assistant.core.History
 import com.foton.assistant.core.HistoryEntry
-import com.foton.assistant.core.FotonSettings
 import com.foton.assistant.core.Settings
 import com.foton.assistant.llm.LlmLoadInfo
 import com.foton.assistant.llm.LlmService
 import com.foton.assistant.model.ModelManager
 import com.foton.assistant.overlay.BubbleKind
 import com.foton.assistant.overlay.OverlayManager
-import com.foton.assistant.service.ListeningService
-import com.foton.assistant.stt.SpeechToText
+import com.foton.assistant.service.ActiveService
 import com.foton.llama.LlamaParams
 import com.foton.llama.PrefixSource
 import kotlinx.coroutines.CompletableDeferred
@@ -33,7 +29,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -49,8 +44,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Режимы Фотона. Сон: круга нет, микрофон выключен, модели выгружены.
- * Активный: круг виден, микрофон слушает, фразы распознаются одна за другой.
+ * Режимы Фотона. Сон: круга нет, модель выгружена. Активный: круг и поле команды на экране,
+ * Qwen в памяти, команды выполняются по очереди.
  */
 class AssistantController(
     private val context: Context,
@@ -61,7 +56,13 @@ class AssistantController(
     enum class Mode { SLEEP, ACTIVE }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val overlay = OverlayManager(context, settings, onTap = { deactivate("касание круга") })
+    val overlay = OverlayManager(
+        context, settings,
+        onTap = { deactivate("касание круга") },
+        onCommand = { submit(it) },
+        onEscape = { deactivate("Esc") },
+        onActivity = { lastActivityAt = SystemClock.uptimeMillis() },
+    )
 
     private val _mode = MutableStateFlow(Mode.SLEEP)
     val mode: StateFlow<Mode> = _mode.asStateFlow()
@@ -70,8 +71,6 @@ class AssistantController(
     private val _status = MutableStateFlow("Спит")
     val status: StateFlow<String> = _status.asStateFlow()
 
-    private val analyzer = VoiceAnalyzer()
-    private val stt = SpeechToText()
     private val llm = LlmService(File(context.filesDir, "llm_cache").apply { mkdirs() })
     private val llmLock = Mutex()
     private val appIndex = AppIndex(context)
@@ -86,46 +85,52 @@ class AssistantController(
             ),
         ),
     )
-    private var capture: AudioCapture? = null
-    private var session: Job? = null
-    private var utterances: Channel<FloatArray>? = null
-    private var segmenter: UtteranceSegmenter? = null
-    private var micStarted = false
-    private var lastToggleAt = 0L
-    @Volatile private var lastSpeechAt = 0L
 
+    private var session: Job? = null
+    private var commands: Channel<String>? = null
+    private var lastToggleAt = 0L
+    @Volatile private var lastActivityAt = 0L
+
+    /** Ярлык, боковая кнопка, кнопка в приложении: включить или выключить. */
     fun toggle(source: String) {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastToggleAt < 400) return
-        lastToggleAt = now
+        if (!debounce()) return
         if (_mode.value == Mode.SLEEP) activate(source) else deactivate(source)
+    }
+
+    /**
+     * Сочетание клавиш. Если Фотон активен, но клавиатура у другого приложения, — вернуть её в поле;
+     * если поле уже в фокусе — выключить.
+     */
+    fun onHotkey() {
+        if (!debounce()) return
+        when {
+            _mode.value == Mode.SLEEP -> activate("сочетание клавиш")
+            overlay.isShowing && !overlay.inputFocused -> overlay.focusInput()
+            else -> deactivate("сочетание клавиш")
+        }
+    }
+
+    private fun debounce(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastToggleAt < 400) return false
+        lastToggleAt = now
+        return true
     }
 
     fun activate(source: String) {
         if (_mode.value == Mode.ACTIVE) return
         Log.i(TAG, "activate: $source")
         _mode.value = Mode.ACTIVE
-        _status.value = "Слушаю"
-        lastSpeechAt = SystemClock.uptimeMillis()
-        micStarted = false
+        _status.value = "Жду команду"
+        lastActivityAt = SystemClock.uptimeMillis()
 
-        // 1. Сначала оверлей (видимое окно), 2. потом foreground-служба микрофона.
+        // 1. Сначала окна (видимое окно даёт право запустить службу из фона), 2. потом foreground-служба.
         val shown = overlay.show()
-        if (!shown) _status.value = "Слушаю (круг не показать: включи службу Фотона)"
+        if (!shown) _status.value = "Круг не показать: включи службу Фотона"
+        runCatching { ActiveService.start(context) }.onFailure { Log.w(TAG, "FGS start failed", it) }
 
-        val channel = Channel<FloatArray>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        utterances = channel
-        segmenter = UtteranceSegmenter(endSilenceMs = settings.current.endOfSpeechMs) { pcm ->
-            channel.trySend(pcm)
-        }
-
-        try {
-            ListeningService.start(context)
-        } catch (e: Exception) {
-            Log.w(TAG, "FGS start failed, mic directly", e)
-            startMic()
-        }
-
+        val channel = Channel<String>(capacity = 8)
+        commands = channel
         session = scope.launch { runSession(channel) }
     }
 
@@ -134,27 +139,19 @@ class AssistantController(
         Log.i(TAG, "deactivate: $reason")
         _mode.value = Mode.SLEEP
         _status.value = "Спит"
-        stopMic()
-        stt.abort()
         llm.abort()
         session?.cancel()
         session = null
-        utterances?.close()
-        utterances = null
+        commands?.close()
+        commands = null
+        overlay.setThinking(false)
         overlay.hide()
-        ListeningService.stop(context)
+        ActiveService.stop(context)
         scope.launch {
             withContext(NonCancellable) {
-                stt.unload()
                 if (_mode.value == Mode.SLEEP && !textTestOpen) llm.unload()
             }
         }
-    }
-
-    /** Колбэк службы: foreground запущен (или нет) — включаем микрофон. */
-    fun onListeningServiceStarted(ok: Boolean, error: String?) {
-        if (!ok) Log.w(TAG, "FGS failed: $error")
-        if (_mode.value == Mode.ACTIVE) startMic()
     }
 
     fun onAccessibilityConnected() {
@@ -166,96 +163,47 @@ class AssistantController(
         overlay.attachAccessibility(null)
     }
 
-    private fun startMic() {
-        if (micStarted || _mode.value != Mode.ACTIVE) return
-        micStarted = true
-        val s = settings.current
-        analyzer.reset()
-        analyzer.sensitivity = s.micSensitivity
-        segmenter?.endSilenceMs = s.endOfSpeechMs
-        capture = AudioCapture(
-            onFrame = { frame ->
-                val v = analyzer.process(frame)
-                segmenter?.push(frame, analyzer.voicedNow)
-                if (v.speaking) lastSpeechAt = SystemClock.uptimeMillis()
-                overlay.setVoice(v)
-            },
-            onSilenced = {
-                scope.launch {
-                    say("Система глушит микрофон. Проверь разрешение «Микрофон» и что Фотон не в спящих приложениях.", BubbleKind.ERROR, 8000)
-                }
-            },
-            onError = { msg -> scope.launch { say(msg, BubbleKind.ERROR, 8000) } },
-        ).also { it.start() }
-    }
-
-    /** Текст рядом с кругом — только в активном режиме (после сна запоздавшие сообщения не всплывают). */
-    private fun say(text: String, kind: BubbleKind = BubbleKind.TEXT, durationMs: Long = 0) {
+    private fun submit(text: String) {
         if (_mode.value != Mode.ACTIVE) return
-        if (durationMs > 0) overlay.showText(text, kind, durationMs) else overlay.showText(text, kind)
+        commands?.trySend(text)
     }
 
-    private fun stopMic() {
-        capture?.stop()
-        capture = null
-        micStarted = false
+    /** Текст у поля — только в активном режиме (после сна запоздавшие сообщения не всплывают). */
+    private fun say(text: String, kind: BubbleKind = BubbleKind.TEXT, durationMs: Long = -1) {
+        if (_mode.value != Mode.ACTIVE) return
+        if (durationMs >= 0) overlay.showText(text, kind, durationMs) else overlay.showText(text, kind)
     }
 
-    private suspend fun runSession(channel: Channel<FloatArray>) = coroutineScope {
+    private suspend fun runSession(channel: Channel<String>) = coroutineScope {
         val s = settings.current
-        val sttReady = CompletableDeferred<Result<Unit>>()
         val llmReady = CompletableDeferred<Result<LlmLoadInfo>>()
 
-        // Whisper и Qwen грузятся сразу при активации, параллельно с речью пользователя.
-        if (!models.isReady(s.whisperModel)) {
-            sttReady.complete(Result.failure(IllegalStateException("Модель распознавания не скачана")))
-            say("Модель распознавания не скачана. Открой Фотон → Мастер настройки.", BubbleKind.ERROR, 8000)
-        } else {
-            launch { sttReady.complete(runCatching { stt.load(models.file(s.whisperModel)) }) }
-        }
+        // Qwen грузится сразу при активации, пока пользователь печатает.
         if (!models.isReady(s.llmModel)) {
             llmReady.complete(Result.failure(IllegalStateException("Языковая модель не скачана")))
+            say("Языковая модель не скачана: открой Фотон → Мастер настройки.", BubbleKind.ERROR, 10_000)
         } else {
             launch { llmReady.complete(runCatching { loadLlm(s) }) }
         }
 
-        launch { silenceWatchdog() }
+        launch { inactivityWatchdog() }
 
-        for (pcm in channel) {
+        for (text in channel) {
+            lastActivityAt = SystemClock.uptimeMillis()
             overlay.setThinking(true)
-            _status.value = "Распознаю…"
-            val loaded = sttReady.await()
-            if (loaded.isFailure) {
-                idle()
-                say("Распознавание недоступно: ${loaded.exceptionOrNull()?.message}", BubbleKind.ERROR, 6000)
-                continue
-            }
-            val heard = runCatching { stt.transcribe(pcm, s.whisperThreads, s.whisperFastMode) }
-            if (_mode.value != Mode.ACTIVE) break
-            val sttResult = heard.getOrElse {
-                idle()
-                say("Ошибка распознавания: ${it.message}", BubbleKind.ERROR, 6000)
-                continue
-            }
-            val text = sttResult.text
-            if (text == null) {
-                idle()
-                continue
-            }
-            Log.i(TAG, "stt %.1fs audio in %d ms".format(pcm.size / 16000f, sttResult.millis))
-
             if (!llmReady.isCompleted) {
-                _status.value = "Готовлю модель…"
-                say("«$text» — модель ещё загружается", BubbleKind.STATUS)
+                _status.value = "Загружаю модель…"
+                say("› $text\nзагружаю модель…", BubbleKind.STATUS, 0)
             } else {
-                say("«$text»", BubbleKind.STATUS)
+                say("› $text", BubbleKind.STATUS, 0)
             }
-            val llmLoad = llmReady.await()
-            if (llmLoad.isFailure) {
+            val load = llmReady.await()
+            if (load.isFailure) {
                 idle()
-                val why = llmLoad.exceptionOrNull()?.message ?: "ошибка"
-                say("$text\n\n$why. Скачай Qwen в мастере настройки.", BubbleKind.ERROR, 8000)
-                history.add(HistoryEntry(System.currentTimeMillis(), text, why, "речь ${sttResult.millis} мс", ok = false))
+                val why = load.exceptionOrNull()?.message ?: "ошибка"
+                overlay.flash(false)
+                say("$why. Скачай Qwen в мастере настройки.", BubbleKind.ERROR)
+                history.add(HistoryEntry(System.currentTimeMillis(), text, why, ok = false))
                 continue
             }
 
@@ -264,19 +212,21 @@ class AssistantController(
             if (_mode.value != Mode.ACTIVE) break
             idle()
             result.onSuccess { r ->
-                say(r.reply, if (r.ok) BubbleKind.TEXT else BubbleKind.ERROR, if (r.ok) 4000 else 7000)
-                history.add(HistoryEntry(System.currentTimeMillis(), text, r.reply, details(sttResult.millis, r), r.ok))
+                overlay.flash(r.ok)
+                say(r.reply, if (r.ok) BubbleKind.TEXT else BubbleKind.ERROR)
+                history.add(HistoryEntry(System.currentTimeMillis(), text, r.reply, details(r), r.ok))
             }.onFailure {
                 val msg = "Ошибка модели: ${it.message}"
-                say(msg, BubbleKind.ERROR, 6000)
-                history.add(HistoryEntry(System.currentTimeMillis(), text, msg, "речь ${sttResult.millis} мс", ok = false))
+                overlay.flash(false)
+                say(msg, BubbleKind.ERROR)
+                history.add(HistoryEntry(System.currentTimeMillis(), text, msg, ok = false))
             }
         }
     }
 
     private fun idle() {
         overlay.setThinking(false)
-        if (_mode.value == Mode.ACTIVE) _status.value = "Слушаю"
+        if (_mode.value == Mode.ACTIVE) _status.value = "Жду команду"
     }
 
     private suspend fun loadLlm(s: FotonSettings): LlmLoadInfo {
@@ -291,18 +241,28 @@ class AssistantController(
         return info
     }
 
-    private fun details(sttMs: Long, r: AgentResult): String = buildString {
-        append("речь $sttMs мс · Qwen ${r.llmMs} мс (${r.promptTokens}+${r.genTokens} ток")
+    private fun details(r: AgentResult): String = buildString {
+        append("Qwen ${r.llmMs} мс (${r.promptTokens}+${r.genTokens} ток")
         r.stats.lastOrNull()?.let { if (it.genTokens > 0) append(", %.1f ток/с".format(it.tokensPerSecond)) }
         append(")")
         for (st in r.steps) append("\n• ").append(st.description).append(if (st.result.ok) "" else " ✗")
+    }
+
+    private suspend fun inactivityWatchdog() {
+        while (currentCoroutineContext().isActive && _mode.value == Mode.ACTIVE) {
+            delay(5_000)
+            val minutes = settings.current.autoSleepMinutes
+            if (minutes > 0 && SystemClock.uptimeMillis() - lastActivityAt > minutes * 60_000L) {
+                deactivate("нет активности $minutes мин")
+                return
+            }
+        }
     }
 
     // ---- Проверка текстом (экран в приложении) ----
 
     @Volatile private var textTestOpen = false
 
-    /** Состояние для экрана проверки: загрузка, промпт и т. п. */
     private val _llmStatus = MutableStateFlow("Модель не загружена")
     val llmStatus: StateFlow<String> = _llmStatus.asStateFlow()
 
@@ -320,7 +280,7 @@ class AssistantController(
 
     suspend fun textCommand(text: String, dryRun: Boolean): TextRun {
         val s = settings.current
-        if (!models.isReady(s.llmModel)) return TextRun(null, null, "Языковая модель не скачана: Мастер настройки → шаг 6")
+        if (!models.isReady(s.llmModel)) return TextRun(null, null, "Языковая модель не скачана: Мастер настройки")
         return llmLock.withLock {
             _llmStatus.value = if (llm.isLoaded) "Проверяю системный промпт…" else "Загружаю Qwen (≈5–15 с)…"
             val load = runCatching { loadLlm(s) }.getOrElse {
@@ -337,17 +297,6 @@ class AssistantController(
     fun abortText() = llm.abort()
 
     fun clearLlmCache() = llm.clearCache()
-
-    private suspend fun silenceWatchdog() {
-        while (currentCoroutineContext().isActive && _mode.value == Mode.ACTIVE) {
-            delay(5_000)
-            val minutes = settings.current.autoSleepMinutes
-            if (minutes > 0 && SystemClock.uptimeMillis() - lastSpeechAt > minutes * 60_000L) {
-                deactivate("тишина $minutes мин")
-                return
-            }
-        }
-    }
 
     companion object {
         private const val TAG = "Foton"

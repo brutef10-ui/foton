@@ -17,7 +17,7 @@ android {
         minSdk = 34
         targetSdk = 36
         versionCode = buildNumber
-        versionName = "0.2.$buildNumber"
+        versionName = "0.3.$buildNumber"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -57,7 +57,6 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":whisper"))
     implementation(project(":llama"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

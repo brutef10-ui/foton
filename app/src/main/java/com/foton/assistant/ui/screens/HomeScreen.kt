@@ -53,11 +53,9 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
     val history by app.controller.history.items.collectAsState()
     val settings by app.settings.state.collectAsState()
     val serviceOn by FotonAccessibilityService.connected.collectAsState()
-    var demoSpeaking by remember { mutableStateOf(false) }
+    var demoTyping by remember { mutableStateOf(false) }
     var demoThinking by remember { mutableStateOf(false) }
 
-    val micOk = remember(tick) { SystemAccess.micGranted(ctx) }
-    val modelOk = rememberModelReady(app.models, settings.whisperModel)
     val llmOk = rememberModelReady(app.models, settings.llmModel)
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -72,14 +70,14 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                PixelOrbPreview(size = 144.dp, speaking = demoSpeaking, thinking = demoThinking)
+                PixelOrbPreview(size = 160.dp, typing = demoTyping, thinking = demoThinking)
                 Text("Фотон", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 Text(
                     "${if (mode == AssistantController.Mode.ACTIVE) "● " else ""}$status · версия ${BuildConfigInfo.versionName(ctx)}",
                     color = FotonMuted,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = demoSpeaking, onClick = { demoSpeaking = !demoSpeaking }, label = { Text("Демо: говорит") })
+                    FilterChip(selected = demoTyping, onClick = { demoTyping = !demoTyping }, label = { Text("Демо: печатаю") })
                     FilterChip(selected = demoThinking, onClick = { demoThinking = !demoThinking }, label = { Text("Демо: думает") })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -96,10 +94,8 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
             Column(Modifier.widthIn(max = 720.dp)) {
                 SectionCard("Готовность") {
                     StatusLine(serviceOn, if (serviceOn) "Служба Фотона работает: ${Hotkey.label(settings.hotkey)} включает и выключает" else "Служба спец. возможностей выключена")
-                    StatusLine(micOk, "Микрофон")
-                    StatusLine(modelOk, if (modelOk) "Модель распознавания готова" else "Модель распознавания не скачана")
                     StatusLine(llmOk, if (llmOk) "Языковая модель готова" else "Языковая модель Qwen не скачана")
-                    if (!serviceOn || !micOk || !modelOk || !llmOk) {
+                    if (!serviceOn || !llmOk) {
                         TextButton(onClick = { onNavigate(Screen.SETUP) }) { Text("Открыть мастер настройки") }
                     }
                 }

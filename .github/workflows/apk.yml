@@ -43,7 +43,7 @@ jobs:
       - name: APK
         id: apk
         run: |
-          NAME="foton-0.2.${{ github.run_number }}.apk"
+          NAME="foton-0.3.${{ github.run_number }}.apk"
           cp app/build/outputs/apk/release/app-release.apk "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
@@ -57,7 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
         run: |
-          gh release create "v0.2.${{ github.run_number }}" "${{ steps.apk.outputs.name }}" \
-            --title "Фотон 0.2.${{ github.run_number }}" \
+          gh release create "v0.3.${{ github.run_number }}" "${{ steps.apk.outputs.name }}" \
+            --title "Фотон 0.3.${{ github.run_number }}" \
             --notes "${NOTES:-Ручная сборка}" \
             --latest

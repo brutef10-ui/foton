@@ -39,7 +39,6 @@ import com.foton.assistant.ui.theme.FotonGreen
 import com.foton.assistant.ui.theme.FotonMuted
 import com.foton.assistant.ui.theme.FotonRed
 import kotlinx.coroutines.delay
-import kotlin.math.sin
 
 /** Счётчик, растущий при каждом возврате на экран: повод перепроверить разрешения. */
 @Composable
@@ -83,26 +82,23 @@ fun StatusLine(ok: Boolean, text: String, optional: Boolean = false) {
 
 /** Живое превью пиксельного круга в приложении (тот же рендерер, что и в оверлее). */
 @Composable
-fun PixelOrbPreview(size: Dp, speaking: Boolean, thinking: Boolean, modifier: Modifier = Modifier) {
+fun PixelOrbPreview(size: Dp, typing: Boolean, thinking: Boolean, modifier: Modifier = Modifier) {
     val renderer = remember { PixelOrbRenderer().also { it.show() } }
     val grid = PixelOrbRenderer.GRID
     val bitmap = remember { Bitmap.createBitmap(grid, grid, Bitmap.Config.ARGB_8888) }
     var frame by remember { mutableIntStateOf(0) }
-    var t by remember { mutableStateOf(0f) }
 
-    LaunchedEffect(speaking) {
-        renderer.voice.speaking = speaking
-        if (!speaking) { renderer.voice.level = 0f; renderer.voice.pitchHz = 0f }
-    }
     LaunchedEffect(thinking) { renderer.setThinking(thinking) }
+    LaunchedEffect(typing) {
+        // Имитация набора: нажатия с неровным ритмом.
+        var k = 0
+        while (typing) {
+            renderer.keystroke()
+            delay(if (k++ % 5 == 4) 420L else 130L)
+        }
+    }
     LaunchedEffect(Unit) {
         while (true) {
-            t += PixelOrbRenderer.FRAME_MS / 1000f
-            if (renderer.voice.speaking) {
-                // Имитация голоса для превью: громкость и тон «гуляют».
-                renderer.voice.level = (0.55f + 0.4f * sin(t * 3.1f)).coerceIn(0f, 1f)
-                renderer.voice.pitchHz = 160f + 90f * sin(t * 0.9f)
-            }
             if (renderer.mode == PixelOrbRenderer.Mode.HIDDEN) renderer.show()
             renderer.step(PixelOrbRenderer.FRAME_MS / 1000f)
             bitmap.setPixels(renderer.pixels, 0, grid, 0, 0, grid, grid)

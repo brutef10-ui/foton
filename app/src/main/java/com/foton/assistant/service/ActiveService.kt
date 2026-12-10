@@ -15,38 +15,25 @@ import com.foton.assistant.R
 import com.foton.assistant.ui.MainActivity
 
 /**
- * Foreground-служба на время активного режима: держит процесс и право на микрофон,
- * показывает уведомление «Фотон слушает» с кнопкой «Выключить».
- * Если тип microphone запрещён системой — запускается как specialUse, микрофон тогда
- * работает за счёт привязки службы спец. возможностей.
+ * Foreground-служба на время активного режима: не даёт системе выгрузить процесс, пока в памяти
+ * языковая модель, и показывает уведомление «Фотон активен» с кнопкой «Выключить».
  */
-class ListeningService : Service() {
+class ActiveService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val controller = FotonApp.get(this).controller
         if (intent?.action == ACTION_STOP) {
-            controller.deactivate("уведомление")
+            FotonApp.get(this).controller.deactivate("уведомление")
             return START_NOT_STICKY
         }
         ensureChannel()
-        val notification = buildNotification()
-        var error: String? = null
-        val ok = try {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            true
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } catch (e: Exception) {
-            error = e.message
-            Log.w(TAG, "microphone FGS refused", e)
-            try {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } catch (e2: Exception) {
-                Log.w(TAG, "specialUse FGS refused too", e2)
-            }
-            false
+            Log.w(TAG, "FGS refused", e)
+            stopSelf()
         }
-        controller.onListeningServiceStarted(ok, error)
         return START_NOT_STICKY
     }
 
@@ -54,7 +41,7 @@ class ListeningService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             val ch = NotificationChannel(CHANNEL_ID, "Фотон активен", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Показывается, пока Фотон слушает команды"
+                description = "Показывается, пока Фотон ждёт команды"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
@@ -63,7 +50,7 @@ class ListeningService : Service() {
 
     private fun buildNotification(): Notification {
         val stop = PendingIntent.getService(
-            this, 1, Intent(this, ListeningService::class.java).setAction(ACTION_STOP),
+            this, 1, Intent(this, ActiveService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val open = PendingIntent.getActivity(
@@ -72,8 +59,8 @@ class ListeningService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_foton)
-            .setContentTitle("Фотон слушает")
-            .setContentText("Говори команду. Ctrl+Shift или касание круга — выключить.")
+            .setContentTitle("Фотон активен")
+            .setContentText("Пиши команду в поле у круга. Ctrl+Shift или касание круга — выключить.")
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Выключить", stop).build())
@@ -83,16 +70,16 @@ class ListeningService : Service() {
 
     companion object {
         private const val TAG = "FotonFgs"
-        private const val CHANNEL_ID = "foton_listening"
+        private const val CHANNEL_ID = "foton_active"
         private const val NOTIFICATION_ID = 17
         private const val ACTION_STOP = "com.foton.assistant.STOP"
 
         fun start(context: Context) {
-            context.startForegroundService(Intent(context, ListeningService::class.java))
+            context.startForegroundService(Intent(context, ActiveService::class.java))
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, ListeningService::class.java))
+            context.stopService(Intent(context, ActiveService::class.java))
         }
     }
 }

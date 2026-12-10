@@ -10,7 +10,7 @@ import android.view.View
 
 /**
  * Показывает кадры [PixelOrbRenderer]: маленький bitmap растягивается без сглаживания.
- * Таймер кадров ~12.5 к/с работает, только пока круг виден.
+ * Таймер кадров ~20 к/с работает, только пока круг виден.
  */
 class PixelOrbView(context: Context, val renderer: PixelOrbRenderer = PixelOrbRenderer()) : View(context) {
 

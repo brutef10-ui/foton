@@ -31,7 +31,6 @@ import com.foton.assistant.FotonApp
 import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.core.Hotkey
 import com.foton.assistant.core.LlmModelChoice
-import com.foton.assistant.core.WhisperModelChoice
 import com.foton.assistant.service.FotonAccessibilityService
 import com.foton.assistant.ui.ModelPicker
 import com.foton.assistant.ui.SectionCard
@@ -49,7 +48,6 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
     val serviceOn by FotonAccessibilityService.connected.collectAsState()
     val mode by app.controller.mode.collectAsState()
 
-    val micOk = remember(tick) { SystemAccess.micGranted(ctx) }
     val notifOk = remember(tick) { SystemAccess.notificationsGranted(ctx) }
     val a11yEnabled = remember(tick) { SystemAccess.accessibilityEnabled(ctx) }
     val batteryOk = remember(tick) { SystemAccess.batteryUnrestricted(ctx) }
@@ -64,21 +62,16 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
     ) {
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("Настройка Фотона", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Пройди шаги по порядку. Всё работает на планшете, аудио никуда не отправляется.", color = FotonMuted)
+            Text("Пройди шаги по порядку. Всё работает на планшете, без интернета.", color = FotonMuted)
 
-            SectionCard("1. Микрофон") {
-                StatusLine(micOk, if (micOk) "Разрешён" else "Нужен, чтобы слышать команды")
-                if (!micOk) Button(onClick = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) }) { Text("Разрешить") }
-            }
-
-            SectionCard("2. Уведомления") {
-                StatusLine(notifOk, if (notifOk) "Разрешены" else "Для значка «Фотон слушает» и итогов задач")
+            SectionCard("1. Уведомления") {
+                StatusLine(notifOk, if (notifOk) "Разрешены" else "Для значка «Фотон активен» и итогов задач")
                 if (!notifOk) Button(onClick = { permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Разрешить") }
             }
 
-            SectionCard("3. Служба спец. возможностей") {
+            SectionCard("2. Служба спец. возможностей") {
                 StatusLine(serviceOn, when {
-                    serviceOn -> "Работает: перехват ${Hotkey.label(settings.hotkey)} и круг поверх экрана"
+                    serviceOn -> "Работает: перехват ${Hotkey.label(settings.hotkey)}, круг и поле команды поверх экрана"
                     a11yEnabled -> "Включена, но ещё не подключилась — выключи и включи её снова"
                     else -> "Выключена"
                 })
@@ -94,7 +87,7 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("4. Батарея") {
+            SectionCard("3. Батарея") {
                 StatusLine(batteryOk, if (batteryOk) "Оптимизация батареи отключена" else "Система может усыпить Фотона")
                 Text(
                     "Samsung: Батарея → Ограничения фонового использования → «Приложения, которые никогда не спят» → добавь Фотон.",
@@ -106,16 +99,7 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("5. Модель распознавания речи") {
-                ModelPicker(
-                    models = app.models,
-                    choices = WhisperModelChoice.entries,
-                    selected = settings.whisperModel,
-                    onSelect = { c -> app.settings.update { it.copy(whisperModel = c) } },
-                )
-            }
-
-            SectionCard("6. Языковая модель Qwen") {
+            SectionCard("4. Языковая модель Qwen") {
                 ModelPicker(
                     models = app.models,
                     choices = LlmModelChoice.entries,
@@ -126,7 +110,7 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 )
             }
 
-            SectionCard("7. Без клавиатуры (по желанию)") {
+            SectionCard("5. Без клавиатуры (по желанию)") {
                 Text(
                     "• Ярлык «Фотон вкл/выкл» на рабочем столе.\n" +
                         "• Боковая кнопка: Доп. функции → Боковая кнопка → Двойное нажатие → Открыть приложение → «Фотон вкл/выкл».\n" +
@@ -136,14 +120,14 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 OutlinedButton(onClick = { SystemAccess.openDefaultAssistant(ctx) }) { Text("Цифровой помощник") }
             }
 
-            SectionCard("8. Запасной оверлей (по желанию)") {
+            SectionCard("6. Запасной оверлей (по желанию)") {
                 StatusLine(overlayOk, if (overlayOk) "Разрешено «Поверх других приложений»" else "Нужно, только если служба спец. возможностей выключена", optional = true)
                 if (!overlayOk) OutlinedButton(onClick = { SystemAccess.openOverlaySettings(ctx) }) { Text("Разрешить") }
             }
 
-            SectionCard("9. Проверка") {
+            SectionCard("7. Проверка") {
                 val active = mode == AssistantController.Mode.ACTIVE
-                StatusLine(active, if (active) "Фотон слушает. Скажи «открой ютуб» или «открой настройки блютуза»." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
+                StatusLine(active, if (active) "Фотон активен. Напиши в поле у круга «открой ютуб» или «настройки блютуза» и нажми Enter." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
             }
 
             Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Готово") }

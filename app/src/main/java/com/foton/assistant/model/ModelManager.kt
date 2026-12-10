@@ -7,7 +7,6 @@ import android.os.StatFs
 import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.ModelChoice
 import com.foton.assistant.core.ModelKind
-import com.foton.assistant.core.WhisperModelChoice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,7 +29,7 @@ sealed interface DownloadState {
 }
 
 /**
- * Файлы моделей (Whisper, Qwen): скачивание системным DownloadManager (переживает сворачивание,
+ * Файл языковой модели (Qwen): скачивание системным DownloadManager (переживает сворачивание,
  * докачивает, показывает уведомление) или импорт готового файла. В APK модели не входят.
  */
 class ModelManager(private val context: Context) {
@@ -72,7 +71,7 @@ class ModelManager(private val context: Context) {
             return
         }
         val req = DownloadManager.Request(Uri.parse(choice.url))
-            .setTitle("Фотон: ${if (kind == ModelKind.LLM) "языковая модель" else "модель распознавания речи"}")
+            .setTitle("Фотон: языковая модель")
             .setDescription(choice.title)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setAllowedOverMetered(true)
@@ -118,7 +117,7 @@ class ModelManager(private val context: Context) {
             }
             if (!hasMagic(tmp, choice.kind)) {
                 tmp.delete()
-                error(if (choice.kind == ModelKind.LLM) "Это не файл GGUF" else "Это не модель whisper.cpp (ggml)")
+                error("Это не файл GGUF")
             }
             target.delete()
             check(tmp.renameTo(target)) { "Не удалось сохранить файл" }
@@ -132,7 +131,6 @@ class ModelManager(private val context: Context) {
         pollJobs[kind] = scope.launch {
             val choice: ModelChoice? = choiceName?.let { n ->
                 when (kind) {
-                    ModelKind.WHISPER -> runCatching { WhisperModelChoice.valueOf(n) }.getOrNull()
                     ModelKind.LLM -> runCatching { LlmModelChoice.valueOf(n) }.getOrNull()
                 }
             }

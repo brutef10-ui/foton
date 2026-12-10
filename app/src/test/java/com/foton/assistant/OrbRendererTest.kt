@@ -20,30 +20,24 @@ class OrbRendererTest {
         val r = PixelOrbRenderer(Random(7))
         val frames = ArrayList<IntArray>()
         val labels = ArrayList<String>()
-        fun snap(n: Int, label: String) = repeat(n) {
-            r.step(dt); frames += r.pixels.copyOf(); labels += label
+        fun snap(n: Int, label: String, every: Int = 1) = repeat(n) { k ->
+            r.step(dt)
+            if (k % every == 0) { frames += r.pixels.copyOf(); labels += label }
         }
 
         r.show()
-        snap(12, "appear")
+        snap(14, "appear")
         assertEquals(Mode.LIVE, r.mode)
-        snap(6, "idle")
-        r.voice.speaking = true
-        r.voice.level = 0.8f
-        r.voice.pitchHz = 140f
-        snap(6, "speak-low")
-        r.voice.pitchHz = 300f
-        r.voice.level = 1f
-        snap(4, "speak-high")
+        snap(20, "idle", every = 2)
+        repeat(6) { r.keystroke(); snap(3, "typing") }
+        snap(10, "typing-end", every = 2)
         r.setThinking(true)
-        assertEquals(Mode.THINKING, r.mode)
-        snap(12, "think")
+        snap(30, "think", every = 2)
         r.setThinking(false)
-        snap(10, "return")
-        assertEquals(Mode.LIVE, r.mode)
-        r.voice.speaking = false
-        r.voice.level = 0f
-        snap(6, "to-blue")
+        r.flash(true)
+        snap(12, "ok")
+        r.flash(false)
+        snap(12, "error", every = 2)
         var hidden = false
         r.hide { hidden = true }
         var guard = 0
@@ -51,14 +45,19 @@ class OrbRendererTest {
         assertTrue(hidden)
         assertEquals(Mode.HIDDEN, r.mode)
 
-        // Раскадровка: 12 кадров в ряд, масштаб 4.
+        sheet(frames, 0xFF1B1D22.toInt(), "build/orb-sheet-dark.png")
+        sheet(frames, 0xFFF2F2F2.toInt(), "build/orb-sheet.png")
+        println("labels=${labels.distinct()} frames=${frames.size}")
+    }
+
+    private fun sheet(frames: List<IntArray>, bg: Int, path: String) {
         val g = PixelOrbRenderer.GRID
-        val scale = 4
+        val scale = 2
         val cols = 12
         val rows = (frames.size + cols - 1) / cols
         val w = cols * g * scale
         val h = rows * g * scale
-        val img = IntArray(w * h) { 0xFFF2F2F2.toInt() }
+        val img = IntArray(w * h) { bg }
         frames.forEachIndexed { k, px ->
             val ox = (k % cols) * g * scale
             val oy = (k / cols) * g * scale
@@ -68,9 +67,7 @@ class OrbRendererTest {
                 for (yy in 0 until scale) for (xx in 0 until scale) img[(oy + y * scale + yy) * w + ox + x * scale + xx] = c
             }
         }
-        val out = File("build/orb-sheet.png")
-        out.writeBytes(png(img, w, h))
-        println("sheet: ${out.absolutePath} labels=${labels.distinct()}")
+        File(path).writeBytes(png(img, w, h))
     }
 
     private fun png(argb: IntArray, w: Int, h: Int): ByteArray {

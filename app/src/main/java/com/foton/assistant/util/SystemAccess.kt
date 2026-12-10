@@ -14,9 +14,6 @@ import com.foton.assistant.service.FotonAccessibilityService
 /** Проверки разрешений и переходы в системные настройки. */
 object SystemAccess {
 
-    fun micGranted(ctx: Context) =
-        ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-
     fun notificationsGranted(ctx: Context) =
         ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 

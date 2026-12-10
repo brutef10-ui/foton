@@ -15,24 +15,30 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import com.foton.assistant.audio.VoiceLevel
+import android.view.inputmethod.InputMethodManager
 import com.foton.assistant.core.OverlayCorner
 import com.foton.assistant.core.Settings as FotonSettingsStore
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Окна поверх экрана: пиксельный круг и плашка с текстом.
+ * Окна поверх экрана: пиксельный круг и рядом поле команды с ответом.
  * Основной способ — TYPE_ACCESSIBILITY_OVERLAY (окно от службы спец. возможностей, отдельное разрешение не нужно),
  * запасной — TYPE_APPLICATION_OVERLAY при разрешении «Поверх других приложений».
- * Все методы вызывать с главного потока, кроме [setVoice].
+ *
+ * Поле забирает клавиатуру при появлении и при касании; касание вне поля отдаёт клавиатуру
+ * приложению под ним. Все методы — с главного потока.
  */
 class OverlayManager(
     private val app: Context,
     private val settings: FotonSettingsStore,
     private val onTap: () -> Unit,
+    private val onCommand: (String) -> Unit,
+    private val onEscape: () -> Unit,
+    private val onActivity: () -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var accessibility: AccessibilityService? = null
@@ -40,25 +46,31 @@ class OverlayManager(
     private var wm: WindowManager? = null
     private var orbView: PixelOrbView? = null
     private var orbParams: WindowManager.LayoutParams? = null
-    private var bubbleView: TextBubbleView? = null
-    private var bubbleParams: WindowManager.LayoutParams? = null
-    private val hideBubble = Runnable { removeBubble() }
+    private var panel: CommandPanel? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+    private val hideReply = Runnable { panel?.clearReply(); relayoutPanel() }
+    private var accent = OrbPalette.BLUE[4]
+    private var thinking = false
+    private val restoreAccent = Runnable { applyAccent() }
 
     val isShowing: Boolean get() = orbView != null
+
+    /** Поле сейчас принимает ввод с клавиатуры. */
+    val inputFocused: Boolean get() = panel?.hasWindowFocus() == true
 
     fun attachAccessibility(service: AccessibilityService?) {
         accessibility = service
     }
 
-    /** Есть ли сейчас способ показать круг. */
     fun canShow(): Boolean = accessibility != null || Settings.canDrawOverlays(app)
 
-    /** Показать круг с анимацией появления. @return false — показать нечем. */
-    @SuppressLint("ClickableViewAccessibility")
+    /** Показать круг (анимация появления) и поле ввода. @return false — показать нечем. */
     fun show(): Boolean {
         if (orbView != null) {
             orbView?.renderer?.let { if (it.mode == PixelOrbRenderer.Mode.DISAPPEARING || it.mode == PixelOrbRenderer.Mode.HIDDEN) it.show() }
             orbView?.startAnimation()
+            if (panel == null) addPanel()
+            focusInput()
             return true
         }
         val (manager, type) = windowHost() ?: return false
@@ -87,12 +99,13 @@ class OverlayManager(
         orbParams = params
         view.renderer.show()
         view.startAnimation()
+        addPanel()
         return true
     }
 
-    /** Скрыть круг: пиксели рассыпаются, потом окно убирается. */
+    /** Скрыть: поле исчезает сразу, круг гаснет анимацией, потом окно убирается. */
     fun hide(onHidden: () -> Unit = {}) {
-        removeBubble()
+        removePanel()
         val view = orbView ?: run { onHidden(); return }
         view.renderer.hide {
             main.post {
@@ -105,53 +118,59 @@ class OverlayManager(
 
     /** Немедленно убрать всё (служба отключена). */
     fun removeAll() {
-        removeBubble()
+        removePanel()
         removeOrb()
     }
 
-    fun setVoice(v: VoiceLevel) {
-        val input = orbView?.renderer?.voice ?: return
-        input.level = v.level
-        input.pitchHz = v.pitchHz
-        input.speaking = v.speaking
+    fun setThinking(value: Boolean) {
+        thinking = value
+        orbView?.renderer?.setThinking(value)
+        applyAccent()
     }
 
-    fun setThinking(thinking: Boolean) {
-        orbView?.renderer?.setThinking(thinking)
+    /** Итог команды: вспышка круга и цвет рамки на секунду. */
+    fun flash(ok: Boolean) {
+        orbView?.renderer?.flash(ok)
+        if (!ok) {
+            setAccentColor(OrbPalette.RED[4])
+            main.removeCallbacks(restoreAccent)
+            main.postDelayed(restoreAccent, 1200)
+        }
     }
 
-    /** Текст рядом с кругом. durationMs = 0 — держать до следующего текста. */
+    /** Текст над/под полем. durationMs = 0 — держать до следующего текста. */
     fun showText(text: String, kind: BubbleKind = BubbleKind.TEXT, durationMs: Long = autoDuration(text)) {
-        val manager = wm ?: windowHost()?.first ?: return
-        val type = orbParams?.type ?: windowHost()?.second ?: return
-        main.removeCallbacks(hideBubble)
-        val view = bubbleView ?: TextBubbleView(accessibility ?: app).also { v ->
-            v.setOnClickListener { removeBubble() }
+        val p = panel ?: return
+        main.removeCallbacks(hideReply)
+        p.showReply(text, kind)
+        relayoutPanel()
+        if (durationMs > 0) main.postDelayed(hideReply, durationMs)
+    }
+
+    /** Забрать клавиатуру в поле (появление, касание поля, повтор сочетания). */
+    fun focusInput() {
+        val p = panel ?: return
+        val params = panelParams ?: return
+        val manager = wm ?: return
+        if (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            runCatching { manager.updateViewLayout(p, params) }
         }
-        view.text = text
-        view.setKind(kind)
-        val params = bubbleParams ?: WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            title = "Foton text"
+        p.input.requestFocus()
+        p.input.post {
+            p.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(p.input, InputMethodManager.SHOW_IMPLICIT)
         }
-        view.measure(
-            View.MeasureSpec.makeMeasureSpec(screen(manager).width(), View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(screen(manager).height(), View.MeasureSpec.AT_MOST),
-        )
-        placeBubble(manager, params, view.measuredWidth, view.measuredHeight)
-        try {
-            if (bubbleView == null) manager.addView(view, params) else manager.updateViewLayout(view, params)
-            bubbleView = view
-            bubbleParams = params
-        } catch (_: Exception) {
-            bubbleView = null
-            bubbleParams = null
-        }
-        if (durationMs > 0) main.postDelayed(hideBubble, durationMs)
+    }
+
+    /** Отдать клавиатуру приложению под полем. */
+    fun releaseInput() {
+        val p = panel ?: return
+        val params = panelParams ?: return
+        if (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0) return
+        p.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(p.windowToken, 0)
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        runCatching { wm?.updateViewLayout(p, params) }
+        p.input.clearFocus()
     }
 
     /** Размер/угол поменялись в настройках. */
@@ -164,9 +183,73 @@ class OverlayManager(
         params.height = size
         placeOrb(manager, params)
         runCatching { manager.updateViewLayout(view, params) }
+        relayoutPanel()
     }
 
     // ---------- Внутреннее ----------
+
+    private fun addPanel() {
+        val manager = wm ?: return
+        val orb = orbParams ?: return
+        val ctx = accessibility ?: app
+        val view = CommandPanel(
+            ctx,
+            onSubmit = { text ->
+                onActivity()
+                onCommand(text)
+            },
+            onEscape = onEscape,
+            onBack = { releaseInput() },
+            onKeystroke = {
+                onActivity()
+                orbView?.renderer?.keystroke()
+            },
+            onTouchInside = { focusInput() },
+            onTouchOutside = { releaseInput() },
+        )
+        val params = WindowManager.LayoutParams(
+            panelWidthPx(manager), WindowManager.LayoutParams.WRAP_CONTENT, orb.type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "Foton input"
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        }
+        panel = view
+        panelParams = params
+        applyAccent()
+        placePanel(manager, view, params)
+        try {
+            manager.addView(view, params)
+        } catch (_: Exception) {
+            panel = null
+            panelParams = null
+            return
+        }
+        view.input.requestFocus()
+    }
+
+    private fun relayoutPanel() {
+        val manager = wm ?: return
+        val view = panel ?: return
+        val params = panelParams ?: return
+        params.width = panelWidthPx(manager)
+        placePanel(manager, view, params)
+        runCatching { manager.updateViewLayout(view, params) }
+    }
+
+    private fun applyAccent() {
+        setAccentColor(if (thinking) OrbPalette.VIOLET[5] else OrbPalette.BLUE[5])
+    }
+
+    private fun setAccentColor(color: Int) {
+        accent = color
+        panel?.setAccent(color)
+    }
 
     private fun windowHost(): Pair<WindowManager, Int>? {
         accessibility?.let {
@@ -178,12 +261,18 @@ class OverlayManager(
         return null
     }
 
-    /** Окно кратно сетке, чтобы пиксели были одинаковыми. */
-    private fun orbWindowPx(ctx: Context): Int {
-        val density = ctx.resources.displayMetrics.density
-        val circlePx = settings.current.overlaySizeDp * density
-        val scale = max(1, (circlePx / PixelOrbRenderer.DIAMETER).roundToInt())
-        return scale * PixelOrbRenderer.GRID
+    /** Окно кратно сетке, чтобы все пиксели были одинаковыми. */
+    private fun orbWindowPx(ctx: Context): Int = orbScale(ctx) * PixelOrbRenderer.GRID
+
+    private fun orbScale(ctx: Context): Int {
+        val circlePx = settings.current.overlaySizeDp * ctx.resources.displayMetrics.density
+        return max(1, (circlePx / PixelOrbRenderer.DIAMETER).roundToInt())
+    }
+
+    private fun panelWidthPx(manager: WindowManager): Int {
+        val dp = app.resources.displayMetrics.density
+        val orbW = orbParams?.width ?: 0
+        return min((440 * dp).toInt(), screen(manager).width() - orbW - (48 * dp).toInt()).coerceAtLeast((200 * dp).toInt())
     }
 
     private fun screen(manager: WindowManager): Rect = manager.currentWindowMetrics.bounds
@@ -207,20 +296,27 @@ class OverlayManager(
         }
     }
 
-    private fun placeBubble(manager: WindowManager, params: WindowManager.LayoutParams, w: Int, h: Int) {
+    /** Поле — сбоку от круга, по его центру; ответ растёт от края экрана внутрь. */
+    private fun placePanel(manager: WindowManager, view: CommandPanel, params: WindowManager.LayoutParams) {
         val bounds = screen(manager)
-        val orb = orbParams
-        val gap = (8 * app.resources.displayMetrics.density).toInt()
-        if (orb == null) {
-            params.x = (bounds.width() - w) / 2
-            params.y = bounds.height() - h - gap * 12
-            return
-        }
-        val orbRightHalf = orb.x + orb.width / 2 > bounds.width() / 2
-        val orbBottomHalf = orb.y + orb.height / 2 > bounds.height() / 2
-        params.x = if (orbRightHalf) orb.x - w - gap else orb.x + orb.width + gap
-        params.y = if (orbBottomHalf) orb.y + orb.height - h else orb.y
-        params.x = params.x.coerceIn(0, max(0, bounds.width() - w))
+        val orb = orbParams ?: return
+        val dp = app.resources.displayMetrics.density
+        val inset = (PixelOrbRenderer.GRID - PixelOrbRenderer.DIAMETER) / 2 * orbScale(view.context)
+        val gap = (6 * dp).toInt()
+        val orbCx = orb.x + orb.width / 2
+        val orbCy = orb.y + orb.height / 2
+        val rightHalf = orbCx > bounds.width() / 2
+        val bottomHalf = orbCy > bounds.height() / 2
+        view.replyAbove = bottomHalf
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(bounds.height(), View.MeasureSpec.AT_MOST),
+        )
+        val h = view.measuredHeight
+        val rowH = view.inputRowHeight
+        params.x = if (rightHalf) orb.x + inset - gap - params.width else orb.x + orb.width - inset + gap
+        params.y = if (bottomHalf) orbCy + rowH / 2 - h else orbCy - rowH / 2
+        params.x = params.x.coerceIn(0, max(0, bounds.width() - params.width))
         params.y = params.y.coerceIn(0, max(0, bounds.height() - h))
     }
 
@@ -230,20 +326,24 @@ class OverlayManager(
         runCatching { wm?.removeView(view) }
         orbView = null
         orbParams = null
-        if (bubbleView == null) wm = null
+        if (panel == null) wm = null
     }
 
-    private fun removeBubble() {
-        main.removeCallbacks(hideBubble)
-        val view = bubbleView ?: return
+    private fun removePanel() {
+        main.removeCallbacks(hideReply)
+        main.removeCallbacks(restoreAccent)
+        val view = panel ?: return
+        runCatching {
+            view.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
         runCatching { (wm ?: windowHost()?.first)?.removeView(view) }
-        bubbleView = null
-        bubbleParams = null
+        panel = null
+        panelParams = null
     }
 
-    private fun autoDuration(text: String): Long = (4000L + text.length * 60L).coerceAtMost(15_000L)
+    private fun autoDuration(text: String): Long = (6000L + text.length * 70L).coerceAtMost(20_000L)
 
-    /** Касание — выключить Фотона; удержание и перетаскивание — двигать круг. */
+    /** Касание — выключить Фотона; удержание и перетаскивание — двигать круг (поле едет следом). */
     private inner class OrbTouch(
         private val manager: WindowManager,
         private val view: View,
@@ -267,9 +367,9 @@ class OverlayManager(
         override fun onTouch(v: View, e: MotionEvent): Boolean {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // Касание вне круга (в прозрачном углу окна) игнорируем.
-                    val r = v.width / 2f
-                    if (hypot(e.x - r, e.y - r) > r) return false
+                    // Касание вне шара (в прозрачном углу окна) игнорируем.
+                    val r = v.width / 2f * PixelOrbRenderer.DIAMETER / PixelOrbRenderer.GRID
+                    if (hypot(e.x - v.width / 2f, e.y - v.height / 2f) > r * 1.1f) return false
                     downX = e.rawX; downY = e.rawY
                     startX = params.x; startY = params.y
                     downAt = SystemClock.uptimeMillis()
@@ -289,12 +389,7 @@ class OverlayManager(
                         params.x = (startX + dx).toInt().coerceIn(0, max(0, b.width() - params.width))
                         params.y = (startY + dy).toInt().coerceIn(0, max(0, b.height() - params.height))
                         runCatching { manager.updateViewLayout(view, params) }
-                        bubbleView?.let { bv ->
-                            bubbleParams?.let { bp ->
-                                placeBubble(manager, bp, bv.width, bv.height)
-                                runCatching { manager.updateViewLayout(bv, bp) }
-                            }
-                        }
+                        relayoutPanel()
                     }
                 }
                 MotionEvent.ACTION_UP -> {

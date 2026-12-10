@@ -38,7 +38,6 @@ import com.foton.assistant.FotonApp
 import com.foton.assistant.core.Hotkey
 import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.OverlayCorner
-import com.foton.assistant.core.WhisperModelChoice
 import com.foton.assistant.service.FotonAccessibilityService
 import com.foton.assistant.ui.Screen
 import com.foton.assistant.ui.SectionCard
@@ -109,7 +108,7 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                 if (!serviceOn) Text("Запись работает, когда включена служба Фотона.", color = MaterialTheme.colorScheme.error)
             }
 
-            SectionCard("Автоотключение при тишине") {
+            SectionCard("Автоотключение без активности") {
                 val options = listOf(0 to "Выкл", 1 to "1 мин", 5 to "5 мин", 10 to "10 мин")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     options.forEachIndexed { i, (minutes, label) ->
@@ -144,54 +143,6 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     }
                 }
                 if (s.overlayX >= 0) Text("Круг перетащен вручную. Выбери угол, чтобы вернуть его.", color = FotonMuted)
-            }
-
-            SectionCard("Распознавание речи") {
-                WhisperModelChoice.entries.forEach { m ->
-                    Row(
-                        Modifier.fillMaxWidth().selectable(selected = s.whisperModel == m, onClick = { update { it.copy(whisperModel = m) } }),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = s.whisperModel == m, onClick = null)
-                        Text(m.title, Modifier.padding(start = 8.dp))
-                    }
-                }
-                Text("Потоков процессора: ${s.whisperThreads}")
-                Slider(
-                    value = s.whisperThreads.toFloat(),
-                    onValueChange = { v -> update { it.copy(whisperThreads = v.roundToInt().coerceIn(2, 8)) } },
-                    valueRange = 2f..8f,
-                    steps = 5,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Быстрый режим")
-                        Text(
-                            "Короткие фразы распознаются в 2–3 раза быстрее, точность может немного упасть.",
-                            style = MaterialTheme.typography.bodySmall, color = FotonMuted,
-                        )
-                    }
-                    Switch(checked = s.whisperFastMode, onCheckedChange = { v -> update { it.copy(whisperFastMode = v) } })
-                }
-                Text("Пауза конца фразы: ${s.endOfSpeechMs} мс")
-                Slider(
-                    value = s.endOfSpeechMs.toFloat(),
-                    onValueChange = { v -> update { it.copy(endOfSpeechMs = ((v / 100).roundToInt() * 100).coerceIn(500, 1500)) } },
-                    valueRange = 500f..1500f,
-                    steps = 9,
-                )
-                Text("Чувствительность микрофона")
-                val sens = listOf("Низкая", "Средняя", "Высокая")
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    sens.forEachIndexed { i, label ->
-                        SegmentedButton(
-                            selected = s.micSensitivity == i,
-                            onClick = { update { it.copy(micSensitivity = i) } },
-                            shape = SegmentedButtonDefaults.itemShape(i, sens.size),
-                        ) { Text(label) }
-                    }
-                }
-                Text("Изменения применяются при следующем включении Фотона.", style = MaterialTheme.typography.bodySmall, color = FotonMuted)
             }
 
             SectionCard("Языковая модель") {

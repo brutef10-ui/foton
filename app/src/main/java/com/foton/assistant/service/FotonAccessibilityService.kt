@@ -30,7 +30,7 @@ class FotonAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         val app = FotonApp.get(this)
         detector = HotkeyDetector(app.settings.current.hotkey) {
-            app.controller.toggle("сочетание клавиш")
+            app.controller.onHotkey()
         }
         scope.launch {
             app.settings.state.map { it.hotkey }.distinctUntilChanged().collect { detector.setCombo(it) }
