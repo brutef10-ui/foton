@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.foton.assistant.FotonApp
 import com.foton.assistant.core.Hotkey
+import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.OverlayCorner
 import com.foton.assistant.core.WhisperModelChoice
 import com.foton.assistant.service.FotonAccessibilityService
@@ -191,6 +192,43 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     }
                 }
                 Text("Изменения применяются при следующем включении Фотона.", style = MaterialTheme.typography.bodySmall, color = FotonMuted)
+            }
+
+            SectionCard("Языковая модель") {
+                LlmModelChoice.entries.forEach { m ->
+                    Row(
+                        Modifier.fillMaxWidth().selectable(selected = s.llmModel == m, onClick = { update { it.copy(llmModel = m) } }),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = s.llmModel == m, onClick = null)
+                        Column(Modifier.padding(start = 8.dp)) {
+                            Text(m.title)
+                            if (!app.models.isReady(m)) Text("не скачана — Мастер настройки → шаг 6", style = MaterialTheme.typography.bodySmall, color = FotonMuted)
+                        }
+                    }
+                }
+                Text("Потоков на генерацию: ${s.llmThreads}")
+                Slider(
+                    value = s.llmThreads.toFloat(),
+                    onValueChange = { v -> update { it.copy(llmThreads = v.roundToInt().coerceIn(2, 8)) } },
+                    valueRange = 2f..8f,
+                    steps = 5,
+                )
+                Text("Потоков на чтение команды: ${s.llmBatchThreads}")
+                Slider(
+                    value = s.llmBatchThreads.toFloat(),
+                    onValueChange = { v -> update { it.copy(llmBatchThreads = v.roundToInt().coerceIn(2, 8)) } },
+                    valueRange = 2f..8f,
+                    steps = 5,
+                )
+                Text(
+                    "Подбирай по скорости в ленте (ток/с). Смена модели или потоков применяется при следующем включении.",
+                    style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onNavigate(Screen.TEXT_TEST) }) { Text("Проверка текстом") }
+                    OutlinedButton(onClick = { app.controller.clearLlmCache() }) { Text("Сбросить кэш промпта") }
+                }
             }
         }
     }

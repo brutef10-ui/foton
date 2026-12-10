@@ -13,12 +13,44 @@ enum class OverlayCorner(val title: String) {
     TOP_LEFT("Слева сверху"),
 }
 
-enum class WhisperModelChoice(val title: String, val fileName: String, val approxBytes: Long) {
+/** Вид модели: где лежит и как проверить, что файл — та самая модель. */
+enum class ModelKind(val magic: ByteArray) {
+    /** ggml-файл whisper.cpp: GGML_FILE_MAGIC 0x67676d6c, little-endian. */
+    WHISPER(byteArrayOf(0x6c, 0x6d, 0x67, 0x67)),
+    /** GGUF llama.cpp. */
+    LLM(byteArrayOf(0x47, 0x47, 0x55, 0x46)),
+}
+
+interface ModelChoice {
+    val name: String
+    val title: String
+    val fileName: String
+    val approxBytes: Long
+    val url: String
+    val kind: ModelKind
+}
+
+enum class WhisperModelChoice(override val title: String, override val fileName: String, override val approxBytes: Long) : ModelChoice {
     SMALL_Q8("Whisper small, сжатая Q8 (≈265 МБ) — быстрее", "ggml-small-q8_0.bin", 264_464_607L),
     SMALL_F16("Whisper small, полная (≈488 МБ)", "ggml-small.bin", 487_601_967L),
     ;
 
-    val url: String get() = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$fileName"
+    override val url: String get() = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$fileName"
+    override val kind: ModelKind get() = ModelKind.WHISPER
+}
+
+enum class LlmModelChoice(
+    override val title: String,
+    override val fileName: String,
+    override val approxBytes: Long,
+    private val repo: String,
+) : ModelChoice {
+    QWEN3_8B("Qwen3 8B, Q4_K_M (≈5 ГБ) — основная", "Qwen3-8B-Q4_K_M.gguf", 5_027_783_488L, "Qwen/Qwen3-8B-GGUF"),
+    QWEN3_4B("Qwen3 4B, Q4_K_M (≈2,5 ГБ) — запасная: быстрее, но проще", "Qwen3-4B-Q4_K_M.gguf", 2_497_280_256L, "Qwen/Qwen3-4B-GGUF"),
+    ;
+
+    override val url: String get() = "https://huggingface.co/$repo/resolve/main/$fileName"
+    override val kind: ModelKind get() = ModelKind.LLM
 }
 
 data class FotonSettings(
@@ -32,6 +64,10 @@ data class FotonSettings(
     val whisperModel: WhisperModelChoice = WhisperModelChoice.SMALL_Q8,
     val whisperThreads: Int = 4,
     val whisperFastMode: Boolean = false,
+    val llmModel: LlmModelChoice = LlmModelChoice.QWEN3_8B,
+    /** Потоки генерации (по одному токену) и обработки промпта. */
+    val llmThreads: Int = 4,
+    val llmBatchThreads: Int = 8,
     /** Пауза тишины, после которой фраза считается законченной. */
     val endOfSpeechMs: Int = 800,
     /** Чувствительность микрофона: 0 — низкая, 1 — средняя, 2 — высокая. */
@@ -64,6 +100,9 @@ class Settings(context: Context) {
             whisperModel = enumOr(prefs.getString("whisperModel", null), d.whisperModel),
             whisperThreads = prefs.getInt("whisperThreads", d.whisperThreads),
             whisperFastMode = prefs.getBoolean("whisperFastMode", d.whisperFastMode),
+            llmModel = enumOr(prefs.getString("llmModel", null), d.llmModel),
+            llmThreads = prefs.getInt("llmThreads", d.llmThreads),
+            llmBatchThreads = prefs.getInt("llmBatchThreads", d.llmBatchThreads),
             endOfSpeechMs = prefs.getInt("endOfSpeechMs", d.endOfSpeechMs),
             micSensitivity = prefs.getInt("micSensitivity", d.micSensitivity),
             setupDone = prefs.getBoolean("setupDone", d.setupDone),
@@ -81,6 +120,9 @@ class Settings(context: Context) {
             .putString("whisperModel", s.whisperModel.name)
             .putInt("whisperThreads", s.whisperThreads)
             .putBoolean("whisperFastMode", s.whisperFastMode)
+            .putString("llmModel", s.llmModel.name)
+            .putInt("llmThreads", s.llmThreads)
+            .putInt("llmBatchThreads", s.llmBatchThreads)
             .putInt("endOfSpeechMs", s.endOfSpeechMs)
             .putInt("micSensitivity", s.micSensitivity)
             .putBoolean("setupDone", s.setupDone)

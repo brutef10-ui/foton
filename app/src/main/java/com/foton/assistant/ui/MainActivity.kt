@@ -20,9 +20,10 @@ import com.foton.assistant.ui.screens.HomeScreen
 import com.foton.assistant.ui.screens.KeyTestScreen
 import com.foton.assistant.ui.screens.SettingsScreen
 import com.foton.assistant.ui.screens.SetupScreen
+import com.foton.assistant.ui.screens.TextTestScreen
 import com.foton.assistant.ui.theme.FotonTheme
 
-enum class Screen { HOME, SETUP, SETTINGS, KEY_TEST }
+enum class Screen { HOME, SETUP, SETTINGS, KEY_TEST, TEXT_TEST }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
                             })
                             Screen.SETTINGS -> SettingsScreen(app, onNavigate = { screen = it })
                             Screen.KEY_TEST -> KeyTestScreen(onBack = { screen = Screen.SETTINGS })
+                            Screen.TEXT_TEST -> TextTestScreen(app, onBack = { screen = Screen.HOME })
                         }
                     }
                 }

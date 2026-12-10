@@ -36,6 +36,7 @@ import com.foton.assistant.ui.PixelOrbPreview
 import com.foton.assistant.ui.Screen
 import com.foton.assistant.ui.SectionCard
 import com.foton.assistant.ui.StatusLine
+import com.foton.assistant.ui.rememberModelReady
 import com.foton.assistant.ui.rememberResumeTick
 import com.foton.assistant.ui.theme.FotonMuted
 import com.foton.assistant.util.SystemAccess
@@ -52,12 +53,12 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
     val history by app.controller.history.items.collectAsState()
     val settings by app.settings.state.collectAsState()
     val serviceOn by FotonAccessibilityService.connected.collectAsState()
-    val download by app.models.whisperDownload.collectAsState()
     var demoSpeaking by remember { mutableStateOf(false) }
     var demoThinking by remember { mutableStateOf(false) }
 
     val micOk = remember(tick) { SystemAccess.micGranted(ctx) }
-    val modelOk = remember(tick, download, settings.whisperModel) { app.models.isReady(settings.whisperModel) }
+    val modelOk = rememberModelReady(app.models, settings.whisperModel)
+    val llmOk = rememberModelReady(app.models, settings.llmModel)
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     LazyColumn(
@@ -87,6 +88,7 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     }
                     OutlinedButton(onClick = { onNavigate(Screen.SETTINGS) }) { Text("Настройки") }
                     OutlinedButton(onClick = { onNavigate(Screen.SETUP) }) { Text("Мастер настройки") }
+                    OutlinedButton(onClick = { onNavigate(Screen.TEXT_TEST) }) { Text("Проверка текстом") }
                 }
             }
         }
@@ -96,7 +98,8 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     StatusLine(serviceOn, if (serviceOn) "Служба Фотона работает: ${Hotkey.label(settings.hotkey)} включает и выключает" else "Служба спец. возможностей выключена")
                     StatusLine(micOk, "Микрофон")
                     StatusLine(modelOk, if (modelOk) "Модель распознавания готова" else "Модель распознавания не скачана")
-                    if (!serviceOn || !micOk || !modelOk) {
+                    StatusLine(llmOk, if (llmOk) "Языковая модель готова" else "Языковая модель Qwen не скачана")
+                    if (!serviceOn || !micOk || !modelOk || !llmOk) {
                         TextButton(onClick = { onNavigate(Screen.SETUP) }) { Text("Открыть мастер настройки") }
                     }
                 }
@@ -110,13 +113,14 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
             }
         }
         if (history.isEmpty()) {
-            item { Text("Здесь появятся распознанные команды.", color = FotonMuted) }
+            item { Text("Здесь появятся команды и что Фотон сделал.", color = FotonMuted) }
         }
         items(history, key = { it.time }) { e ->
             Column(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
                 SectionCard(timeFmt.format(Date(e.time))) {
                     Text(e.heard, style = MaterialTheme.typography.bodyLarge)
-                    Text(e.reply, color = FotonMuted, style = MaterialTheme.typography.bodySmall)
+                    Text(e.reply, color = if (e.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                    if (e.details.isNotEmpty()) Text(e.details, color = FotonMuted, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

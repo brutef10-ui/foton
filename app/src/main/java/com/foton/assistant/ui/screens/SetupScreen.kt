@@ -11,20 +11,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,25 +30,23 @@ import androidx.compose.ui.unit.dp
 import com.foton.assistant.FotonApp
 import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.core.Hotkey
+import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.WhisperModelChoice
-import com.foton.assistant.model.DownloadState
 import com.foton.assistant.service.FotonAccessibilityService
+import com.foton.assistant.ui.ModelPicker
 import com.foton.assistant.ui.SectionCard
 import com.foton.assistant.ui.StatusLine
 import com.foton.assistant.ui.rememberResumeTick
 import com.foton.assistant.ui.theme.FotonMuted
 import com.foton.assistant.util.SystemAccess
-import kotlinx.coroutines.launch
 
 @Composable
 fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     var bump by remember { mutableIntStateOf(0) }
     val tick = rememberResumeTick() + bump
     val settings by app.settings.state.collectAsState()
     val serviceOn by FotonAccessibilityService.connected.collectAsState()
-    val download by app.models.whisperDownload.collectAsState()
     val mode by app.controller.mode.collectAsState()
 
     val micOk = remember(tick) { SystemAccess.micGranted(ctx) }
@@ -60,12 +54,8 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
     val a11yEnabled = remember(tick) { SystemAccess.accessibilityEnabled(ctx) }
     val batteryOk = remember(tick) { SystemAccess.batteryUnrestricted(ctx) }
     val overlayOk = remember(tick) { SystemAccess.overlayAllowed(ctx) }
-    val modelOk = remember(tick, download, settings.whisperModel) { app.models.isReady(settings.whisperModel) }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { bump++ }
-    val fileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch { app.models.importWhisper(uri, settings.whisperModel); bump++ }
-    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -117,40 +107,26 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
             }
 
             SectionCard("5. Модель распознавания речи") {
-                StatusLine(modelOk, if (modelOk) "${settings.whisperModel.title} — готова" else "Не скачана")
-                WhisperModelChoice.entries.forEach { choice ->
-                    Row(
-                        Modifier.fillMaxWidth().selectable(
-                            selected = settings.whisperModel == choice,
-                            onClick = { app.settings.update { it.copy(whisperModel = choice) } },
-                        ),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = settings.whisperModel == choice, onClick = null)
-                        Text(choice.title, Modifier.padding(start = 8.dp))
-                    }
-                }
-                when (val d = download) {
-                    is DownloadState.Running -> {
-                        val p = if (d.total > 0) d.bytes.toFloat() / d.total else 0f
-                        LinearProgressIndicator(progress = { p.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                        Text("${d.bytes / 1_048_576} / ${d.total / 1_048_576} МБ", color = FotonMuted)
-                        OutlinedButton(onClick = { app.models.cancelWhisper() }) { Text("Отменить") }
-                    }
-                    is DownloadState.Failed -> Text(d.message, color = MaterialTheme.colorScheme.error)
-                    else -> Unit
-                }
-                if (download !is DownloadState.Running) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { app.models.downloadWhisper(settings.whisperModel) }) {
-                            Text(if (modelOk) "Скачать заново" else "Скачать")
-                        }
-                        OutlinedButton(onClick = { fileLauncher.launch(arrayOf("*/*")) }) { Text("Выбрать файл") }
-                    }
-                }
+                ModelPicker(
+                    models = app.models,
+                    choices = WhisperModelChoice.entries,
+                    selected = settings.whisperModel,
+                    onSelect = { c -> app.settings.update { it.copy(whisperModel = c) } },
+                )
             }
 
-            SectionCard("6. Без клавиатуры (по желанию)") {
+            SectionCard("6. Языковая модель Qwen") {
+                ModelPicker(
+                    models = app.models,
+                    choices = LlmModelChoice.entries,
+                    selected = settings.llmModel,
+                    onSelect = { c -> app.settings.update { it.copy(llmModel = c) } },
+                    note = "Понимает команды и выбирает действие. Файл ≈5 ГБ: качай по Wi‑Fi, загрузка идёт в фоне " +
+                        "и докачивается после обрыва. Первая команда после скачивания готовит модель до минуты, дальше — секунды.",
+                )
+            }
+
+            SectionCard("7. Без клавиатуры (по желанию)") {
                 Text(
                     "• Ярлык «Фотон вкл/выкл» на рабочем столе.\n" +
                         "• Боковая кнопка: Доп. функции → Боковая кнопка → Двойное нажатие → Открыть приложение → «Фотон вкл/выкл».\n" +
@@ -160,14 +136,14 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 OutlinedButton(onClick = { SystemAccess.openDefaultAssistant(ctx) }) { Text("Цифровой помощник") }
             }
 
-            SectionCard("7. Запасной оверлей (по желанию)") {
+            SectionCard("8. Запасной оверлей (по желанию)") {
                 StatusLine(overlayOk, if (overlayOk) "Разрешено «Поверх других приложений»" else "Нужно, только если служба спец. возможностей выключена", optional = true)
                 if (!overlayOk) OutlinedButton(onClick = { SystemAccess.openOverlaySettings(ctx) }) { Text("Разрешить") }
             }
 
-            SectionCard("8. Проверка") {
+            SectionCard("9. Проверка") {
                 val active = mode == AssistantController.Mode.ACTIVE
-                StatusLine(active, if (active) "Фотон слушает. Скажи что-нибудь — текст появится рядом с кругом." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
+                StatusLine(active, if (active) "Фотон слушает. Скажи «открой ютуб» или «открой настройки блютуза»." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
             }
 
             Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Готово") }
