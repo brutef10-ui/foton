@@ -1,0 +1,63 @@
+name: Сборка APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: NDK и CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;29.0.14206865" "cmake;3.31.6" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Тесты
+        run: ./gradlew --no-daemon testReleaseUnitTest
+
+      - name: Сборка
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: APK
+        id: apk
+        run: |
+          NAME="foton-0.1.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foton-apk
+          path: ${{ steps.apk.outputs.name }}
+
+      - name: Релиз (скачивание прямо на планшет)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.head_commit.message }}
+        run: |
+          gh release create "v0.1.${{ github.run_number }}" "${{ steps.apk.outputs.name }}" \
+            --title "Фотон 0.1.${{ github.run_number }}" \
+            --notes "${NOTES:-Ручная сборка}" \
+            --latest
