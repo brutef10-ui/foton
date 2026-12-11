@@ -74,6 +74,57 @@ void log_cb(enum ggml_log_level level, const char *text, void *) {
     if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) __android_log_write(ANDROID_LOG_WARN, TAG, text);
 }
 
+// Прогресс долгих шагов (загрузка модели, расчёт системной части) — в Kotlin через ProgressListener.
+// stage: 0 — загрузка модели, 1 — системная часть, 2 — системная часть черновика, 3 — загрузка черновика.
+struct Progress {
+    JNIEnv *env = nullptr;
+    jobject listener = nullptr;
+    jmethodID mid = nullptr;
+    int stage = 0;
+    int last = -1;
+
+    void report(int done, int total) {
+        if (!listener || !mid || total <= 0) return;
+        const int pct = (int) ((long long) done * 100 / total);
+        if (pct == last) return;
+        last = pct;
+        env->CallVoidMethod(listener, mid, stage, done, total);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            listener = nullptr;
+        }
+    }
+};
+
+thread_local Progress *g_progress = nullptr;
+
+struct ProgressScope {
+    Progress p;
+    ProgressScope(JNIEnv *env, jobject listener, int stage) {
+        if (listener) {
+            jclass cls = env->GetObjectClass(listener);
+            p.mid = env->GetMethodID(cls, "onProgress", "(III)V");
+            env->DeleteLocalRef(cls);
+            if (!p.mid) env->ExceptionClear();
+            p.env = env;
+            p.listener = listener;
+        }
+        p.stage = stage;
+        g_progress = &p;
+    }
+    void stage(int st) {
+        p.stage = st;
+        p.last = -1;
+    }
+    ~ProgressScope() { g_progress = nullptr; }
+};
+
+bool load_progress_cb(float progress, void *data) {
+    auto *s = static_cast<Progress *>(data);
+    if (s) s->report((int) (progress * 1000), 1000);
+    return true;
+}
+
 bool abort_cb(void *data) {
     return static_cast<Llm *>(data)->abort.load();
 }
@@ -151,6 +202,7 @@ int eval_tokens(Side &s, const std::vector<llama_token> &tokens, int pos0, Logit
         }
         const int rc = llama_process(s.ctx, LLAMA_PROCESS_TYPE_DECODE, s.batch);
         if (rc != 0) return rc;
+        if (g_progress && n > s.n_batch) g_progress->report(i + m, n);
     }
     return 0;
 }
@@ -192,11 +244,16 @@ void truncate(Side &s, size_t n) {
     s.kv.resize(n);
 }
 
-llama_token argmax(llama_context *ctx, int32_t idx, int n_vocab) {
+// Самый вероятный токен, кроме запрещённых (например, <think> там, где размышлять не нужно).
+llama_token argmax(llama_context *ctx, int32_t idx, int n_vocab, const std::vector<llama_token> &banned) {
     const float *logits = llama_get_logits_ith(ctx, idx);
     if (!logits) return -1;
-    int best = 0;
-    for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[best]) best = i;
+    int best = -1;
+    for (int i = 0; i < n_vocab; ++i) {
+        if (best >= 0 && logits[i] <= logits[best]) continue;
+        if (!banned.empty() && std::find(banned.begin(), banned.end(), i) != banned.end()) continue;
+        best = i;
+    }
     return best;
 }
 
@@ -287,16 +344,19 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_foton_llama_LlamaNative_nativeLoad(JNIEnv *env, jclass, jstring jpath, jint nCtx, jint nThreads,
-                                            jint nThreadsBatch, jint nBatch) {
+                                            jint nThreadsBatch, jint nBatch, jobject listener) {
     std::call_once(g_backend_once, [] {
         llama_log_set(log_cb, nullptr);
         llama_backend_init();
     });
     const std::string path = jstr(env, jpath);
     auto t0 = Clock::now();
+    ProgressScope progress(env, listener, 0);
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.progress_callback = load_progress_cb;
+    mp.progress_callback_user_data = &progress.p;
     llama_model *model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) {
         LOGW("failed to load model %s", path.c_str());
@@ -323,14 +383,18 @@ Java_com_foton_llama_LlamaNative_nativeLoad(JNIEnv *env, jclass, jstring jpath, 
 
 /** Модель-черновик для спекулятивного декодирования. Словарь должен совпадать с основной. */
 JNIEXPORT jboolean JNICALL
-Java_com_foton_llama_LlamaNative_nativeLoadDraft(JNIEnv *env, jclass, jlong h, jstring jpath, jint nThreads, jint draftK) {
+Java_com_foton_llama_LlamaNative_nativeLoadDraft(JNIEnv *env, jclass, jlong h, jstring jpath, jint nThreads, jint draftK,
+                                                 jobject listener) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return JNI_FALSE;
     s->d.free_all();
     const std::string path = jstr(env, jpath);
     auto t0 = Clock::now();
+    ProgressScope progress(env, listener, 3);
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.progress_callback = load_progress_cb;
+    mp.progress_callback_user_data = &progress.p;
     llama_model *model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) return JNI_FALSE;
     const llama_vocab *dv = llama_model_get_vocab(model);
@@ -387,13 +451,24 @@ Java_com_foton_llama_LlamaNative_nativeTokenCount(JNIEnv *env, jclass, jlong h, 
     return (jint) tokenize(s->vocab, from_jstring_utf8(env, text), false).size();
 }
 
+JNIEXPORT jintArray JNICALL
+Java_com_foton_llama_LlamaNative_nativeTokenize(JNIEnv *env, jclass, jlong h, jstring text) {
+    auto *s = reinterpret_cast<Llm *>(h);
+    if (!s) return nullptr;
+    const std::vector<llama_token> t = tokenize(s->vocab, from_jstring_utf8(env, text), false);
+    jintArray arr = env->NewIntArray((jsize) t.size());
+    if (!t.empty()) env->SetIntArrayRegion(arr, 0, (jsize) t.size(), reinterpret_cast<const jint *>(t.data()));
+    return arr;
+}
+
 /**
  * Кладёт системную часть в KV-кэш (позиции с 0) основной модели и черновика. Сначала пробует файл
  * cachePath (сохранённое состояние того же текста), иначе считает (переиспользуя общее начало) и сохраняет.
  * @return 0 — посчитана, 1 — загружена из файла, 2 — уже была в памяти, <0 — ошибка.
  */
 JNIEXPORT jint JNICALL
-Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, jstring jtext, jstring jcache) {
+Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, jstring jtext, jstring jcache,
+                                                 jobject listener) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return -1;
     s->abort.store(false);
@@ -404,12 +479,14 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
     if (tokens.empty()) return -2;
     if ((int) tokens.size() + 512 > (int) llama_n_ctx(s->t.ctx)) return -3;
 
+    ProgressScope progress(env, listener, 1);
     const int source = prime(s->t, tokens, cache);
     if (source < 0) {
         LOGW("prefix failed: %d", source);
         return source;
     }
     if (s->d.ok()) {
+        progress.stage(2);
         const int ds = prime(s->d, tokens, cache.empty() ? cache : cache + ".draft");
         if (ds < 0) {
             LOGW("draft prefix failed: %d", ds);
@@ -432,7 +509,7 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
  */
 JNIEXPORT jstring JNICALL
 Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, jstring jsuffix, jint maxTokens,
-                                                jobjectArray jstops, jobject listener) {
+                                                jobjectArray jstops, jobject listener, jintArray jbanned) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return nullptr;
     s->abort.store(false);
@@ -449,6 +526,12 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
             stops.push_back(from_jstring_utf8(env, js));
             env->DeleteLocalRef(js);
         }
+    }
+    std::vector<llama_token> banned;
+    if (jbanned) {
+        const jsize n = env->GetArrayLength(jbanned);
+        banned.resize((size_t) n);
+        if (n > 0) env->GetIntArrayRegion(jbanned, 0, n, reinterpret_cast<jint *>(banned.data()));
     }
     jmethodID onText = nullptr;
     if (listener) {
@@ -511,13 +594,13 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
 
     auto t1 = Clock::now();
     int k_cur = s->draft_k; // длина черновика подстраивается под то, как часто он угадывает
-    llama_token next = argmax(s->t.ctx, -1, s->n_vocab);
+    llama_token next = argmax(s->t.ctx, -1, s->n_vocab, banned);
     // Обычный шаг без черновика: next в KV, следующий токен — по логитам.
     auto plain = [&](size_t p) -> bool {
         std::vector<llama_token> one{next};
         if (eval_tokens(s->t, one, (int) p, Logits::LAST) != 0) return false;
         s->t.kv.push_back(next);
-        next = argmax(s->t.ctx, -1, s->n_vocab);
+        next = argmax(s->t.ctx, -1, s->n_vocab, banned);
         return true;
     };
     while (!done && next >= 0) {
@@ -537,7 +620,7 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
         if (ensure(s->d, seq, true) == 0) {
             const int k = std::min(k_cur, limit - st.gen_tokens);
             for (int j = 0; j < k; ++j) {
-                const llama_token dj = argmax(s->d.ctx, -1, s->n_vocab);
+                const llama_token dj = argmax(s->d.ctx, -1, s->n_vocab, banned);
                 if (dj < 0) break;
                 draft.push_back(dj);
                 if (llama_vocab_is_eog(s->vocab, dj) || j == k - 1) break;
@@ -563,7 +646,7 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
         size_t a = 0;
         llama_token correction = -1;
         for (size_t i = 0; i <= draft.size(); ++i) {
-            const llama_token ti = argmax(s->t.ctx, (int32_t) i, s->n_vocab);
+            const llama_token ti = argmax(s->t.ctx, (int32_t) i, s->n_vocab, banned);
             if (i < draft.size() && ti == draft[i]) {
                 ++a;
                 continue;

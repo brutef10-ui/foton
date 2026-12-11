@@ -79,7 +79,7 @@ class Agent(private val llm: LlmService, val registry: ToolRegistry, private val
 
             val answer = if (thinking) {
                 onStatus?.invoke("Размышляю…")
-                generateThinking(suffix, raw, stats, onPartial)
+                generateThinking(suffix, raw, stats, onPartial, onStatus)
             } else {
                 val gen = llm.generate(suffix, MAX_TOKENS, QwenPrompt.STOPS, listener(onPartial))
                 raw += gen.text
@@ -93,7 +93,12 @@ class Agent(private val llm: LlmService, val registry: ToolRegistry, private val
             if (calls.isEmpty() && round == 0) {
                 // Страховки: отказ на «найди …» → поиск; «не знаю» → сведения из интернета.
                 val refused = SearchFallback.looksLikeRefusal(parsed.text)
-                val fallback = (if (refused) SearchFallback.detect(command) else null)
+                val play = if (refused && Fallbacks.wantsPlay(command, requireMedia = true) && registry.get("play_video") != null) {
+                    ToolCall("play_video", JSONObject().put("query", Fallbacks.playQuery(command)))
+                } else {
+                    null
+                }
+                val fallback = play ?: (if (refused) SearchFallback.detect(command) else null)
                     ?: if ((refused || Fallbacks.looksUnsure(parsed.text)) && Fallbacks.isQuestion(command) &&
                         registry.get("web_lookup") != null
                     ) {
@@ -116,6 +121,17 @@ class Agent(private val llm: LlmService, val registry: ToolRegistry, private val
                 }
                 val ok = parsed.malformed == 0 && parsed.text.isNotBlank()
                 return result(summarize(steps, text), ok || steps.any { it.result.ok })
+            }
+
+            // «Включи …», а модель открыла только поиск в YouTube — включаем само видео.
+            if (registry.get("play_video") != null && Fallbacks.wantsPlay(command, requireMedia = false)) {
+                calls = calls.map { c ->
+                    if (c.name == "search" && c.str("where").lowercase() == "youtube") {
+                        ToolCall("play_video", JSONObject().put("query", c.str("query").ifEmpty { Fallbacks.playQuery(command) }))
+                    } else {
+                        c
+                    }
+                }
             }
 
             val results = ArrayList<String>()
@@ -150,32 +166,34 @@ class Agent(private val llm: LlmService, val registry: ToolRegistry, private val
     }
 
     /**
-     * Ответ с размышлением: модель рассуждает в <think> (не больше [THINK_BUDGET] токенов), потом отвечает.
-     * Не уложилась — рассуждение закрывается принудительно, и она отвечает по тому, что успела.
-     * Возвращает только ответ (без рассуждения).
+     * Ответ с размышлением: модель рассуждает в <think> не больше [THINK_BUDGET] токенов, затем блок
+     * закрывается (сам или принудительно) и она отвечает уже без размышлений. Возвращает только ответ.
      */
     private suspend fun generateThinking(
         suffix: String,
         raw: MutableList<String>,
         stats: MutableList<GenStats>,
         onPartial: ((String) -> Unit)?,
+        onStatus: ((String) -> Unit)?,
     ): String {
-        val afterThink = onPartial?.let { cb ->
-            TextListener { text ->
-                val answer = text.substringAfter("</think>", "")
-                val visible = answer.substringBefore("<tool_call>").trim()
-                if (visible.isNotEmpty() && !visible.startsWith("<")) cb(visible)
+        val started = System.nanoTime()
+        var lastStatus = 0L
+        val progress = TextListener {
+            // Пока размышляет — раз в секунду показывать, сколько уже идёт.
+            val sec = (System.nanoTime() - started) / 1_000_000_000L
+            if (sec != lastStatus) {
+                lastStatus = sec
+                onStatus?.invoke("Размышляю… $sec с")
             }
         }
-        val first = llm.generate(suffix, THINK_BUDGET + MAX_TOKENS, QwenPrompt.STOPS, afterThink)
-        raw += first.text
-        stats += first.stats
-        if (first.text.contains("</think>")) return first.text.substringAfter("</think>").trim()
-        val closed = suffix + first.text.trimEnd() + "\n</think>\n\n"
-        val second = llm.generate(closed, MAX_TOKENS, QwenPrompt.STOPS, listener(onPartial))
-        raw += second.text
-        stats += second.stats
-        return second.text.trim()
+        val thought = llm.generate(suffix, THINK_BUDGET, QwenPrompt.STOPS + "</think>", progress, allowThink = true)
+        raw += thought.text
+        stats += thought.stats
+        val closed = suffix + thought.text.trimEnd() + "\n</think>\n\n"
+        val answer = llm.generate(closed, MAX_TOKENS, QwenPrompt.STOPS, listener(onPartial))
+        raw += answer.text
+        stats += answer.stats
+        return answer.text.trim()
     }
 
     private fun listener(onPartial: ((String) -> Unit)?): TextListener? = onPartial?.let { cb ->
@@ -227,6 +245,6 @@ class Agent(private val llm: LlmService, val registry: ToolRegistry, private val
         const val MAX_ROUNDS = 3
         const val MAX_CALLS = 4
         const val MAX_TOKENS = 640
-        const val THINK_BUDGET = 1024
+        const val THINK_BUDGET = 512
     }
 }

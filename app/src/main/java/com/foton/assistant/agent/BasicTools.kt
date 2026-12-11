@@ -13,8 +13,8 @@ import com.foton.assistant.memory.Fact
 class OpenAppTool(private val index: AppIndex, private val launcher: Launcher) : Tool {
     override val name = "open_app"
     override val category = PermissionCategory.OPEN_APPS
-    override val description = "Открыть установленное приложение по названию."
-    override val params = listOf(ToolParam("name", "Название приложения, например YouTube, Telegram, Камера"))
+    override val description = "Открыть приложение."
+    override val params = listOf(ToolParam("name", "Название как пишется: YouTube, Telegram, Chrome, Камера, Мои файлы"))
 
     override fun describe(call: ToolCall): String {
         val q = call.str("name")
@@ -40,11 +40,11 @@ class OpenAppTool(private val index: AppIndex, private val launcher: Launcher) :
 class OpenSettingsTool(private val launcher: Launcher) : Tool {
     override val name = "open_settings"
     override val category = PermissionCategory.OPEN_SETTINGS
-    override val description = "Открыть экран системных настроек. Только открывает экран, ничего не меняет."
+    override val description = "Открыть экран системных настроек (только открыть)."
     override val params = listOf(
         ToolParam(
             "screen",
-            "Какой экран: " + SettingsScreen.entries.joinToString("; ") { "${it.key} — ${it.hint}" },
+            "display — яркость, тема, шрифт; sound — громкость; security — блокировка, отпечаток; storage — память; остальные — по названию",
             enum = SettingsScreen.entries.map { it.key },
         ),
     )
@@ -71,7 +71,7 @@ class OpenSettingsTool(private val launcher: Launcher) : Tool {
 class OpenAppInfoTool(private val index: AppIndex, private val launcher: Launcher) : Tool {
     override val name = "open_app_info"
     override val category = PermissionCategory.OPEN_SETTINGS
-    override val description = "Открыть страницу «О приложении» в настройках: разрешения, уведомления, память, остановка, удаление конкретного приложения."
+    override val description = "Открыть настройки конкретного приложения: разрешения, уведомления, остановка, удаление."
     override val params = listOf(ToolParam("name", "Название приложения"))
 
     override fun describe(call: ToolCall): String {
@@ -100,10 +100,10 @@ class SearchTool(private val launcher: Launcher) : Tool {
 
     override val name = "search"
     override val category = PermissionCategory.SEARCH
-    override val description = "Найти что угодно: видео, ютуберов и каналы — в YouTube; информацию, людей, новости, сайты — в интернете; приложения — в Play Маркете; места и адреса — на картах."
+    override val description = "Открыть список результатов поиска, чтобы пользователь посмотрел сам."
     override val params = listOf(
-        ToolParam("where", "Где искать: youtube — видео, блогеры, каналы; web — интернет; play_store — приложения и игры; maps — места, адреса, заведения", enum = Where.entries.map { it.key }),
-        ToolParam("query", "Поисковый запрос как его ввёл бы человек, на языке пользователя"),
+        ToolParam("where", "youtube — видео, каналы; web — сайты; play_store — приложения; maps — места", enum = Where.entries.map { it.key }),
+        ToolParam("query", "Поисковый запрос"),
     )
 
     private fun where(call: ToolCall) = Where.entries.firstOrNull { it.key == call.str("where").lowercase() } ?: Where.WEB
@@ -144,8 +144,8 @@ class SearchTool(private val launcher: Launcher) : Tool {
 class RememberTool(private val add: (String, Fact.Source) -> Boolean) : Tool {
     override val name = "remember"
     override val category = PermissionCategory.MEMORY
-    override val description = "Запомнить надолго факт о пользователе: имя, занятия, интересы, вкусы, как с ним общаться, или то, что он просит запомнить."
-    override val params = listOf(ToolParam("fact", "Короткий факт от третьего лица, например: «Зовут Артём», «Любит пиксель-арт», «Просит отвечать без смайликов»"))
+    override val description = "Запомнить факт о пользователе: имя, интересы, вкусы, как с ним общаться."
+    override val params = listOf(ToolParam("fact", "Короткий факт, например «Зовут Артём», «Любит пиксель-арт»"))
 
     override fun describe(call: ToolCall): String = "запомнить: ${call.str("fact")}"
 
@@ -161,8 +161,8 @@ class RememberTool(private val add: (String, Fact.Source) -> Boolean) : Tool {
 class WebLookupTool(private val web: com.foton.assistant.net.WebLookup) : Tool {
     override val name = "web_lookup"
     override val category = PermissionCategory.INTERNET
-    override val description = "Найти в интернете сведения для ответа: кто это (певец, блогер, актёр), что за песня, фильм, игра, событие, свежие новости, цены, даты, факты, в которых ты не уверен. Результат вернётся тебе — ответь по нему."
-    override val params = listOf(ToolParam("query", "Короткий поисковый запрос, например «Шаман певец биография»"))
+    override val description = "Найти сведения в интернете для ответа (кто это, что за песня, новости, факты). Результат вернётся тебе."
+    override val params = listOf(ToolParam("query", "Короткий поисковый запрос"))
 
     override fun describe(call: ToolCall): String = "ищу в интернете «${call.str("query")}»"
 
@@ -191,7 +191,7 @@ class WebLookupTool(private val web: com.foton.assistant.net.WebLookup) : Tool {
 class ReadScreenTool(private val read: suspend () -> String?) : Tool {
     override val name = "read_screen"
     override val category = PermissionCategory.SCREEN
-    override val description = "Прочитать, что сейчас на экране планшета (текст открытого приложения: статья, переписка, видео, ошибка, форма). Вызывай, когда пользователь говорит «это», «тут», «на экране», просит перевести, пересказать, объяснить или ответить на то, что видит."
+    override val description = "Прочитать текст на экране (открытое приложение). Результат вернётся тебе."
     override val params = emptyList<ToolParam>()
 
     override fun describe(call: ToolCall): String = "смотрю на экран"
@@ -203,5 +203,44 @@ class ReadScreenTool(private val read: suspend () -> String?) : Tool {
                 forModel = "Экран прочитать не удалось. Скажи об этом пользователю.",
             )
         return ToolResult(true, "Смотрю на экран", needsFollowUp = true, forModel = "Сейчас на экране:\n$text")
+    }
+}
+
+/** Включить конкретное видео: найти первое подходящее на YouTube и открыть его — оно сразу играет. */
+class PlayVideoTool(
+    private val launcher: Launcher,
+    private val web: com.foton.assistant.net.WebLookup,
+    private val internetAllowed: () -> Boolean,
+) : Tool {
+    override val name = "play_video"
+    override val category = PermissionCategory.SEARCH
+    override val description = "Включить видео, клип, песню или трек на YouTube (найдёт и запустит)."
+    override val params = listOf(ToolParam("query", "Что включить, например «Шаман Я русский клип»"))
+
+    override fun describe(call: ToolCall): String = "включаю «${call.str("query")}»"
+
+    override suspend fun execute(call: ToolCall): ToolResult {
+        val q = call.str("query")
+        if (q.isEmpty()) return ToolResult(false, "Не понял, что включить")
+        val video = if (internetAllowed()) runCatching { web.firstYouTubeVideo(q) }.getOrNull() else null
+        if (video != null) {
+            val app = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:${video.id}")).setPackage(YOUTUBE)
+            val site = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=${video.id}"))
+            if (launcher.start(app) || launcher.start(site)) {
+                return ToolResult(true, "Включаю: ${video.title.ifEmpty { q }}")
+            }
+        }
+        // Не нашли точное видео — хотя бы поиск в YouTube.
+        val search = Intent(Intent.ACTION_SEARCH).setPackage(YOUTUBE).putExtra("query", q)
+        val searchSite = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(q)}"))
+        return if (launcher.start(search) || launcher.start(searchSite)) {
+            ToolResult(true, if (internetAllowed()) "Точное видео не нашёл — открыл поиск «$q» в YouTube" else "Интернет запрещён в разрешениях — открыл поиск «$q» в YouTube")
+        } else {
+            ToolResult(false, "Не удалось открыть YouTube")
+        }
+    }
+
+    companion object {
+        const val YOUTUBE = "com.google.android.youtube"
     }
 }

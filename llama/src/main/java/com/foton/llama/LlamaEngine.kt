@@ -5,7 +5,7 @@ import java.io.Closeable
 import java.io.File
 
 data class LlamaParams(
-    val nCtx: Int = 8192,
+    val nCtx: Int = 6144,
     val threads: Int = 4,
     val threadsBatch: Int = 8,
     val batch: Int = 512,
@@ -44,8 +44,8 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
      * при следующем запуске она не пересчитывается (секунды вместо десятков секунд). Если в кэше уже
      * лежит начало этого текста (например, та же системная часть без правил), считается только хвост.
      */
-    fun setPrefix(text: String, cacheFile: File?): PrefixSource {
-        val rc = LlamaNative.nativeSetPrefix(requireHandle(), text, cacheFile?.absolutePath)
+    fun setPrefix(text: String, cacheFile: File?, progress: ProgressListener? = null): PrefixSource {
+        val rc = LlamaNative.nativeSetPrefix(requireHandle(), text, cacheFile?.absolutePath, progress)
         return when (rc) {
             0 -> PrefixSource.COMPUTED
             1 -> PrefixSource.FILE
@@ -56,12 +56,18 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
     }
 
     /**
-     * Ответ на suffix (всё после системной части). Общее начало с прошлым запросом не пересчитывается,
+     * Ответ на suffix (всё после системной части). [banned] — токены, которые модель не может выбрать. Общее начало с прошлым запросом не пересчитывается,
      * поэтому длинный разговор не замедляет каждый ответ. [listener] получает текст по ходу генерации.
      */
-    fun generate(suffix: String, maxTokens: Int, stops: List<String> = emptyList(), listener: TextListener? = null): Generation {
+    fun generate(
+        suffix: String,
+        maxTokens: Int,
+        stops: List<String> = emptyList(),
+        listener: TextListener? = null,
+        banned: IntArray? = null,
+    ): Generation {
         val h = requireHandle()
-        val text = LlamaNative.nativeGenerate(h, suffix, maxTokens, stops.toTypedArray(), listener)
+        val text = LlamaNative.nativeGenerate(h, suffix, maxTokens, stops.toTypedArray(), listener, banned)
             ?: error("Модель не смогла обработать запрос")
         return Generation(text, stats())
     }
@@ -70,13 +76,15 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
      * Модель-черновик (та же семья, маленькая): ускоряет ответ, не меняя его.
      * @return false — не загрузилась или словарь не совпадает с основной моделью.
      */
-    fun loadDraft(path: String, threads: Int, draftK: Int = 5): Boolean =
-        LlamaNative.nativeLoadDraft(requireHandle(), path, threads, draftK)
+    fun loadDraft(path: String, threads: Int, draftK: Int = 5, progress: ProgressListener? = null): Boolean =
+        LlamaNative.nativeLoadDraft(requireHandle(), path, threads, draftK, progress)
 
     fun freeDraft() {
         val h = handle
         if (h != 0L) LlamaNative.nativeFreeDraft(h)
     }
+
+    fun tokenize(text: String): IntArray = LlamaNative.nativeTokenize(requireHandle(), text) ?: IntArray(0)
 
     fun tokenCount(text: String): Int = LlamaNative.nativeTokenCount(requireHandle(), text)
 
@@ -110,8 +118,8 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
     private fun requireHandle(): Long = handle.also { check(it != 0L) { "Модель выгружена" } }
 
     companion object {
-        fun load(modelPath: String, params: LlamaParams = LlamaParams()): LlamaEngine {
-            val h = LlamaNative.nativeLoad(modelPath, params.nCtx, params.threads, params.threadsBatch, params.batch)
+        fun load(modelPath: String, params: LlamaParams = LlamaParams(), progress: ProgressListener? = null): LlamaEngine {
+            val h = LlamaNative.nativeLoad(modelPath, params.nCtx, params.threads, params.threadsBatch, params.batch, progress)
             require(h != 0L) { "Не удалось загрузить модель: $modelPath" }
             return LlamaEngine(h)
         }

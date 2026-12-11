@@ -6,6 +6,7 @@ import com.foton.llama.Generation
 import com.foton.llama.LlamaEngine
 import com.foton.llama.LlamaParams
 import com.foton.llama.PrefixSource
+import com.foton.llama.ProgressListener
 import com.foton.llama.TextListener
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -21,7 +22,23 @@ data class LlmLoadInfo(
     val prefixMs: Long,
     val prefixTokens: Int,
     val reused: Boolean,
-)
+    val draftMs: Long = 0,
+    val draftActive: Boolean = false,
+) {
+    /** Коротко для ленты: что и сколько заняло. */
+    fun describe(): String = buildString {
+        if (!reused) append("модель ${loadMs / 1000.0} с")
+        if (draftMs > 0) append(if (isEmpty()) "" else ", ").append("ускоритель ${draftMs / 1000.0} с")
+        val src = when (prefixSource) {
+            PrefixSource.COMPUTED -> "посчитана"
+            PrefixSource.FILE -> "с диска"
+            PrefixSource.MEMORY -> "в памяти"
+        }
+        if (prefixSource != PrefixSource.MEMORY || isNotEmpty()) {
+            append(if (isEmpty()) "" else ", ").append("инструкция $prefixTokens ток $src за ${prefixMs / 1000.0} с")
+        }
+    }
+}
 
 /**
  * Qwen в отдельном потоке. Загрузка при активации, выгрузка при сне.
@@ -46,6 +63,8 @@ class LlmService(private val cacheDir: File) {
         private set
     @Volatile var prefixTokens: Int = 0
         private set
+    /** Токены <think>/</think>: в обычном режиме запрещены, чтобы модель не начинала скрытое размышление. */
+    private var thinkTokens: IntArray? = null
 
     suspend fun ensureLoaded(
         modelFile: File,
@@ -53,8 +72,22 @@ class LlmService(private val cacheDir: File) {
         staticPrefix: String,
         block: String,
         draftFile: File? = null,
+        onProgress: ((String) -> Unit)? = null,
     ): LlmLoadInfo =
         withContext(dispatcher) {
+            val progress = onProgress?.let { cb ->
+                ProgressListener { stage, done, total ->
+                    val pct = if (total > 0) done * 100 / total else 0
+                    cb(
+                        when (stage) {
+                            0 -> "Загружаю модель… $pct%"
+                            1 -> "Готовлю инструкцию… $pct% (один раз, потом с диска)"
+                            2 -> "Готовлю ускоритель… $pct%"
+                            else -> "Загружаю ускоритель… $pct%"
+                        },
+                    )
+                }
+            }
             val key = "${modelFile.absolutePath}|${modelFile.length()}|$params"
             var e = engine
             var loadMs = 0L
@@ -67,19 +100,24 @@ class LlmService(private val cacheDir: File) {
                 draftActive = false
                 require(modelFile.exists()) { "Нет файла модели ${modelFile.name}" }
                 val t0 = SystemClock.elapsedRealtime()
-                e = LlamaEngine.load(modelFile.absolutePath, params)
+                e = LlamaEngine.load(modelFile.absolutePath, params, progress)
                 engine = e
                 loadedKey = key
                 nCtx = params.nCtx
                 loadMs = SystemClock.elapsedRealtime() - t0
                 reused = false
+                thinkTokens = listOf("<think>", "</think>").map { e.tokenize(it) }
+                    .filter { it.size == 1 }.map { it[0] }.toIntArray().takeIf { it.isNotEmpty() }
                 Log.i(TAG, "qwen loaded in $loadMs ms; ${LlamaEngine.systemInfo()}")
             }
             // Черновик: подключить, сменить или убрать. После смены системная часть ляжет и в его кэш.
             val dKey = draftFile?.let { "${it.absolutePath}|${it.length()}" }
+            var draftMs = 0L
             if (dKey != draftKey) {
                 e.freeDraft()
-                draftActive = draftFile != null && e.loadDraft(draftFile.absolutePath, params.threads)
+                val td = SystemClock.elapsedRealtime()
+                draftActive = draftFile != null && e.loadDraft(draftFile.absolutePath, params.threads, progress = progress)
+                if (draftFile != null) draftMs = SystemClock.elapsedRealtime() - td
                 draftKey = dKey
                 prefixKey = null
                 Log.i(TAG, "draft: ${if (draftActive) "on" else "off"}")
@@ -91,13 +129,13 @@ class LlmService(private val cacheDir: File) {
             val t1 = SystemClock.elapsedRealtime()
             val source = when {
                 prefixKey == pKey -> PrefixSource.MEMORY
-                block.isEmpty() -> e.setPrefix(staticPrefix, staticFile)
-                fullFile.exists() -> e.setPrefix(full, fullFile)
+                block.isEmpty() -> e.setPrefix(staticPrefix, staticFile, progress)
+                fullFile.exists() -> e.setPrefix(full, fullFile, progress)
                 else -> {
                     // Сначала неизменная часть (с диска или считаем), затем только хвост с правилами.
-                    e.setPrefix(staticPrefix, staticFile)
-                    e.setPrefix(full, fullFile)
-                    PrefixSource.COMPUTED
+                    val first = e.setPrefix(staticPrefix, staticFile, progress)
+                    e.setPrefix(full, fullFile, progress)
+                    if (first == PrefixSource.FILE) PrefixSource.FILE else PrefixSource.COMPUTED
                 }
             }
             prefixKey = pKey
@@ -108,13 +146,20 @@ class LlmService(private val cacheDir: File) {
             val prefixMs = SystemClock.elapsedRealtime() - t1
             prefixTokens = e.stats().prefixTokens
             Log.i(TAG, "prefix $prefixTokens tok from $source in $prefixMs ms")
-            LlmLoadInfo(loadMs, source, prefixMs, prefixTokens, reused)
+            LlmLoadInfo(loadMs, source, prefixMs, prefixTokens, reused, draftMs, draftActive)
         }
 
-    suspend fun generate(suffix: String, maxTokens: Int, stops: List<String>, listener: TextListener? = null): Generation =
+    /** [allowThink] = false — модель не может открыть блок размышлений (быстрый ответ). */
+    suspend fun generate(
+        suffix: String,
+        maxTokens: Int,
+        stops: List<String>,
+        listener: TextListener? = null,
+        allowThink: Boolean = false,
+    ): Generation =
         withContext(dispatcher) {
             val e = engine ?: error("Языковая модель не загружена")
-            e.generate(suffix, maxTokens, stops, listener)
+            e.generate(suffix, maxTokens, stops, listener, if (allowThink) null else thinkTokens)
         }
 
     suspend fun tokenCount(text: String): Int = withContext(dispatcher) {

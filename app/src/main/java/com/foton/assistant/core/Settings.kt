@@ -84,6 +84,8 @@ data class FotonSettings(
     val speculative: Boolean = true,
     /** Размышлять перед ответом на задачи (математика, логика, код). */
     val thinkTasks: Boolean = true,
+    /** Сколько минут держать модель в памяти после сна (0 — выгружать сразу, -1 — не выгружать). */
+    val keepModelMinutes: Int = 15,
     val setupDone: Boolean = false,
 ) {
     fun permission(c: PermissionCategory): PermissionLevel = permissions[c] ?: c.default
@@ -140,6 +142,7 @@ class Settings(context: Context) {
             autoMemory = prefs.getBoolean("autoMemory", d.autoMemory),
             speculative = prefs.getBoolean("speculative", d.speculative),
             thinkTasks = prefs.getBoolean("thinkTasks", d.thinkTasks),
+            keepModelMinutes = prefs.getInt("keepModelMinutes", d.keepModelMinutes),
             setupDone = prefs.getBoolean("setupDone", d.setupDone),
         )
     }
@@ -160,6 +163,7 @@ class Settings(context: Context) {
             .putBoolean("autoMemory", s.autoMemory)
             .putBoolean("speculative", s.speculative)
             .putBoolean("thinkTasks", s.thinkTasks)
+            .putInt("keepModelMinutes", s.keepModelMinutes)
             .putBoolean("setupDone", s.setupDone)
             .apply()
     }

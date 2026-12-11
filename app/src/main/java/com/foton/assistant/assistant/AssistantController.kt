@@ -1,5 +1,6 @@
 package com.foton.assistant.assistant
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +18,7 @@ import com.foton.assistant.agent.PermissionCategory
 import com.foton.assistant.agent.PermissionGate
 import com.foton.assistant.agent.PermissionLevel
 import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.PlayVideoTool
 import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.RememberTool
 import com.foton.assistant.agent.SearchTool
@@ -96,6 +98,7 @@ class AssistantController(
     private val llmLock = Mutex()
     private val appIndex = AppIndex(context)
     private val launcher = Launcher(context)
+    private val web = WebLookup()
     val agent = Agent(
         llm,
         ToolRegistry(
@@ -103,8 +106,9 @@ class AssistantController(
                 OpenAppTool(appIndex, launcher),
                 OpenSettingsTool(launcher),
                 OpenAppInfoTool(appIndex, launcher),
+                PlayVideoTool(launcher, web) { settings.current.permission(PermissionCategory.INTERNET) != PermissionLevel.DENY },
                 SearchTool(launcher),
-                WebLookupTool(WebLookup()),
+                WebLookupTool(web),
                 ReadScreenTool {
                     withContext(Dispatchers.Default) { FotonAccessibilityService.instance?.let { ScreenReader.read(it) } }
                 },
@@ -118,6 +122,11 @@ class AssistantController(
     private var commands: Channel<String>? = null
     private var lastToggleAt = 0L
     @Volatile private var refreshPrefix = false
+    @Volatile private var commandPending = false
+    /** Команда, которая ждёт загрузки модели (показывается вместе с прогрессом). */
+    @Volatile private var pendingText: String? = null
+    /** Как прошла последняя загрузка — один раз показывается в ленте. */
+    @Volatile private var lastLoad: com.foton.assistant.llm.LlmLoadInfo? = null
     @Volatile private var lastActivityAt = 0L
 
     /** Ярлык, боковая кнопка, кнопка в приложении: включить или выключить. */
@@ -152,6 +161,7 @@ class AssistantController(
         _mode.value = Mode.ACTIVE
         _status.value = "Жду команду"
         lastActivityAt = SystemClock.uptimeMillis()
+        unloadJob?.cancel()
 
         // 1. Сначала окна (видимое окно даёт право запустить службу из фона), 2. потом foreground-служба.
         val shown = overlay.show()
@@ -179,7 +189,24 @@ class AssistantController(
         scope.launch {
             withContext(NonCancellable) {
                 extractFacts()
-                if (_mode.value == Mode.SLEEP && !textTestOpen) llm.unload()
+                scheduleUnload()
+            }
+        }
+    }
+
+    private var unloadJob: Job? = null
+
+    /** Модель остаётся в памяти ещё N минут после сна: повторное включение — мгновенно. */
+    private fun scheduleUnload() {
+        unloadJob?.cancel()
+        if (_mode.value != Mode.SLEEP || textTestOpen) return
+        val minutes = settings.current.keepModelMinutes
+        if (minutes < 0) return
+        unloadJob = scope.launch {
+            if (minutes > 0) delay(minutes * 60_000L)
+            if (_mode.value == Mode.SLEEP && !textTestOpen) {
+                withContext(NonCancellable) { llm.unload() }
+                Log.i(TAG, "model unloaded after sleep")
             }
         }
     }
@@ -238,21 +265,45 @@ class AssistantController(
             llmReady.complete(Result.failure(IllegalStateException("Языковая модель не скачана")))
             say("Языковая модель не скачана: открой Фотон → Мастер настройки.", BubbleKind.ERROR, 10_000)
         } else {
-            launch { llmReady.complete(runCatching { loadLlm(s) }) }
+            val wasLoaded = llm.isLoaded
+            launch {
+                val t0 = SystemClock.elapsedRealtime()
+                val r = runCatching {
+                    loadLlm(s) { msg ->
+                        main.post {
+                            if (_mode.value == Mode.ACTIVE) {
+                                val shown = pendingText?.let { "› $it\n$msg" } ?: msg
+                                overlay.showText(shown, BubbleKind.STATUS, 0)
+                            }
+                        }
+                    }
+                }
+                llmReady.complete(r)
+                r.onSuccess { info ->
+                    lastLoad = info
+                    val sec = (SystemClock.elapsedRealtime() - t0) / 1000.0
+                    if (!wasLoaded && !commandPending) say("Готов (загрузка %.0f с)".format(sec), BubbleKind.STATUS, 3000)
+                }.onFailure { e ->
+                    say("Модель не загрузилась: ${e.message}", BubbleKind.ERROR, 10_000)
+                }
+            }
         }
 
         launch { inactivityWatchdog() }
 
         for (text in channel) {
+            commandPending = true
             lastActivityAt = SystemClock.uptimeMillis()
             overlay.setThinking(true)
             if (!llmReady.isCompleted) {
                 _status.value = "Загружаю модель…"
-                say("› $text\nзагружаю модель…", BubbleKind.STATUS, 0)
+                pendingText = text
+                say("› $text\nжду загрузку модели…", BubbleKind.STATUS, 0)
             } else {
                 say("› $text", BubbleKind.STATUS, 0)
             }
             var load = llmReady.await()
+            pendingText = null
             if (load.isSuccess && refreshPrefix) {
                 // Новый разговор: подхватить свежие правила и факты (считается только их блок).
                 refreshPrefix = false
@@ -275,7 +326,7 @@ class AssistantController(
                         text,
                         history = past,
                         think = settings.current.thinkTasks && Fallbacks.isTask(text),
-                        onStatus = { st -> if (_mode.value == Mode.ACTIVE) overlay.showText(st, BubbleKind.STATUS, 0) },
+                        onStatus = { st -> main.post { if (_mode.value == Mode.ACTIVE) overlay.showText(st, BubbleKind.STATUS, 0) } },
                         confirm = { q ->
                             overlay.setThinking(false)
                             val ok = overlay.ask(q)
@@ -305,26 +356,54 @@ class AssistantController(
     }
 
     private fun idle() {
+        commandPending = false
         overlay.setThinking(false)
         if (_mode.value == Mode.ACTIVE) _status.value = "Жду команду"
     }
 
-    private suspend fun loadLlm(s: FotonSettings): LlmLoadInfo {
+    private suspend fun loadLlm(s: FotonSettings, onProgress: ((String) -> Unit)? = null): LlmLoadInfo {
         val block = QwenPrompt.contextBlock(s.ruleList, memory.facts.value.map { it.text })
-        val info = llm.ensureLoaded(
-            models.file(s.llmModel),
-            LlamaParams(threads = s.llmThreads, threadsBatch = s.llmBatchThreads),
-            agent.systemPrefix,
-            block,
-            draftFile = if (s.speculative && models.isReady(DraftModelChoice.QWEN3_06B)) models.file(DraftModelChoice.QWEN3_06B) else null,
-        )
+        val modelFile = models.file(s.llmModel)
+        val params = LlamaParams(threads = s.llmThreads, threadsBatch = s.llmBatchThreads)
+        var draft = if (s.speculative && models.isReady(DraftModelChoice.QWEN3_06B)) models.file(DraftModelChoice.QWEN3_06B) else null
+        if (!llm.isLoaded) {
+            // Не хватает памяти — система начнёт выгружать её на диск, и загрузка растянется на минуты.
+            val avail = availableMemory()
+            val needMain = modelFile.length() + params.nCtx * 80_000L + 700_000_000L
+            val needDraft = (draft?.length() ?: 0L) + params.nCtx * 64_000L + 200_000_000L
+            if (draft != null && avail < needMain + needDraft) {
+                draft = null
+                onProgress?.invoke("Мало свободной памяти — ускоритель пропускаю")
+                Log.i(TAG, "draft skipped: avail ${avail / 1_000_000} MB")
+            }
+            if (avail < needMain) {
+                val gb = { b: Long -> "%.1f".format(b / 1e9) }
+                say(
+                    "Свободно ${gb(avail)} ГБ памяти, модели нужно ≈${gb(needMain)} ГБ — загрузка может идти минуты. " +
+                        "Закрой тяжёлые приложения (игры, браузер с кучей вкладок).",
+                    BubbleKind.ERROR, 12_000,
+                )
+            }
+        }
+        val info = llm.ensureLoaded(modelFile, params, agent.systemPrefix, block, draftFile = draft, onProgress = onProgress)
         if (info.prefixSource == PrefixSource.COMPUTED) {
             Log.i(TAG, "system prompt computed: ${info.prefixTokens} tok in ${info.prefixMs} ms (saved to disk)")
         }
         return info
     }
 
+    private fun availableMemory(): Long = runCatching {
+        val mi = ActivityManager.MemoryInfo()
+        context.getSystemService(ActivityManager::class.java).getMemoryInfo(mi)
+        mi.availMem
+    }.getOrDefault(Long.MAX_VALUE)
+
     private fun details(r: AgentResult): String = buildString {
+        lastLoad?.let { l ->
+            val d = l.describe()
+            if (d.isNotEmpty()) append("Загрузка: ").append(d).append('\n')
+            lastLoad = null
+        }
         append("Qwen ${r.llmMs} мс (${r.promptTokens}+${r.genTokens} ток")
         val genMs = r.stats.sumOf { it.genMs }
         if (r.genTokens > 0 && genMs > 0) append(", %.1f ток/с".format(r.genTokens * 1000.0 / genMs))
@@ -358,7 +437,7 @@ class AssistantController(
 
     fun onTextTestClosed() {
         textTestOpen = false
-        if (_mode.value == Mode.SLEEP) scope.launch { withContext(NonCancellable) { llm.unload() } }
+        scheduleUnload()
         _llmStatus.value = "Модель не загружена"
     }
 

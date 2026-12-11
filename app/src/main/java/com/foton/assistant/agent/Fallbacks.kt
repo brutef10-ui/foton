@@ -29,16 +29,37 @@ object Fallbacks {
     fun queryOf(command: String): String =
         command.trim().replace(Regex("^фотон[,\\s]+", RegexOption.IGNORE_CASE), "").trimEnd('?', '!', '.').trim()
 
-    private val mathExpr = Regex("""\d+(?:[.,]\d+)?\s*[-+*/×÷^=]\s*\d|\d+\s*%|√""")
+    // Явное вычисление: умножение, деление, степень, корень, проценты (а не «2-3 дня» или даты).
+    private val mathExpr = Regex("""\d+(?:[.,]\d+)?\s*[*/×÷^]\s*\d|\d+\s*%\s*от|√|\bx\s*[=^]""")
     private val taskWords = Regex(
-        "реши|решить|решение|задач|вычисл|посчитай|подсчитай|рассчитай|сколько будет|докажи|уравнен|интеграл|" +
+        "реши |решить |реши:|задачу|задача:|задачк|вычисли|посчитай|подсчитай|рассчитай|докажи|уравнен|интеграл|" +
             "производн|вероятност|логическ|загадк|головоломк|алгоритм|напиши код|напиши функци|напиши программ|" +
-            "исправь код|найди ошибку в коде|оптимизируй|проанализируй|сравни|составь план|распиши план|пошагово",
+            "напиши скрипт|исправь код|найди ошибку в коде",
     )
 
-    /** Задача, где размышление заметно улучшает ответ (математика, логика, код, анализ). */
+    /** Задача, где размышление заметно улучшает ответ (математика, логика, код). */
     fun isTask(command: String): Boolean {
         val c = command.lowercase()
         return mathExpr.containsMatchIn(c) || taskWords.containsMatchIn(c)
+    }
+
+    private val playVerb = Regex(
+        "^(?:фотон[,\\s]+)?(?:пожалуйста[,\\s]+)?(?:включи|включить|поставь|поставить|запусти|вруби|вруби-ка|воспроизведи|проиграй|хочу посмотреть|хочу послушать|покажи видео)(?!\\p{L})(?:\\s+мне)?\\s*(.*)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val media = Regex("видео|видос|клип|песн|трек|музык|ролик|серию|сериал|фильм|мульт|стрим|альбом|ютуб|youtube|подкаст")
+
+    /** «включи/поставь …» — просьба запустить видео или музыку (а не, например, Bluetooth). */
+    fun wantsPlay(command: String, requireMedia: Boolean): Boolean {
+        val m = playVerb.find(command.trim()) ?: return false
+        return !requireMedia || media.containsMatchIn(m.groupValues[1].lowercase())
+    }
+
+    /** Что искать для «включи видео как варить борщ на ютубе» → «как варить борщ». */
+    fun playQuery(command: String): String {
+        val rest = playVerb.find(command.trim())?.groupValues?.get(1) ?: command
+        return rest.replace(Regex("(?i)\\s*(?:на|в)\\s+(?:ютубе|ютуб|youtube)(?!\\p{L})"), " ")
+            .replace(Regex("(?i)^(?:видео|видос|ролик)\\s+"), "")
+            .replace(Regex("\\s+"), " ").trim().trimEnd('.', '!', '?')
     }
 }

@@ -194,6 +194,22 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     }
                     Switch(checked = s.thinkTasks, onCheckedChange = { v -> update { it.copy(thinkTasks = v) } })
                 }
+                Text("Держать модель в памяти после сна")
+                val keep = listOf(0 to "Сразу выгружать", 5 to "5 мин", 15 to "15 мин", 60 to "1 час", -1 to "Всегда")
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    keep.forEachIndexed { i, (minutes, label) ->
+                        SegmentedButton(
+                            selected = s.keepModelMinutes == minutes,
+                            onClick = { update { it.copy(keepModelMinutes = minutes) } },
+                            shape = SegmentedButtonDefaults.itemShape(i, keep.size),
+                        ) { Text(label, maxLines = 1) }
+                    }
+                }
+                Text(
+                    "Пока модель в памяти, повторное включение — мгновенное. Батарею это не тратит, только оперативную память; " +
+                        "если её не хватит, система сама закроет Фотона, и в следующий раз он загрузится заново.",
+                    style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+                )
                 Text(
                     "Подбирай по скорости в ленте (ток/с). Смена модели, ускорителя или потоков применяется при следующем включении.",
                     style = MaterialTheme.typography.bodySmall, color = FotonMuted,

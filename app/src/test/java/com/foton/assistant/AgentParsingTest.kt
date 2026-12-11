@@ -16,6 +16,7 @@ import com.foton.assistant.agent.RememberTool
 import com.foton.assistant.agent.SearchFallback
 import com.foton.assistant.agent.SearchTool
 import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.PlayVideoTool
 import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.Tool
 import com.foton.assistant.agent.WebLookupTool
@@ -111,7 +112,8 @@ class AgentParsingTest {
         val launcher = Launcher(ctx)
         val index = AppIndex(ctx)
         return listOf(
-            OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher), SearchTool(launcher),
+            OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher),
+            PlayVideoTool(launcher, WebLookup()) { true }, SearchTool(launcher),
             WebLookupTool(WebLookup()), ReadScreenTool { null }, RememberTool { _, _ -> true },
         )
     }
@@ -204,6 +206,17 @@ class AgentParsingTest {
         assertTrue(Fallbacks.isTask("реши уравнение x^2 - 4 = 0"))
         assertTrue(Fallbacks.isTask("сколько будет 17*23"))
         assertTrue(!Fallbacks.isTask("открой ютуб"))
+        assertTrue(!Fallbacks.isTask("напомни через 2-3 дня"))
+        assertTrue(!Fallbacks.isTask("сравни айфон и самсунг"))
+        assertTrue(Fallbacks.wantsPlay("включи видео как варить борщ на ютубе", requireMedia = true))
+        assertTrue(!Fallbacks.wantsPlay("включи блютуз", requireMedia = true))
+        assertTrue(Fallbacks.wantsPlay("поставь Шамана Я русский", requireMedia = false))
+        assertEquals("как варить борщ", Fallbacks.playQuery("включи видео как варить борщ на ютубе"))
+        assertEquals("клип Шамана", Fallbacks.playQuery("Фотон, поставь мне клип Шамана"))
+        val yt = "var ytInitialData = {\"contents\":[{\"adSlotRenderer\":{}},{\"videoRenderer\":{\"videoId\":\"dQw4w9WgXcQ\",\"thumbnail\":{},\"title\":{\"runs\":[{\"text\":\"SHAMAN \\u2014 Я РУССКИЙ\"}]}}}]}"
+        val v = WebLookup.parseYouTubeResults(yt)!!
+        assertEquals("dQw4w9WgXcQ", v.id)
+        assertEquals("SHAMAN — Я РУССКИЙ", v.title)
         assertTrue(Fallbacks.isQuestion("кто такой Шаман"))
         assertTrue(Fallbacks.isQuestion("Фотон, а сколько лет Земле"))
         assertTrue(Fallbacks.isQuestion("это какой-то певец?"))

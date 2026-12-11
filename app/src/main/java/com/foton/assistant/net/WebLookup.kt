@@ -24,6 +24,8 @@ class WebLookup(private val timeoutMs: Int = 7000) {
 
     data class Article(val title: String, val text: String)
 
+    data class Video(val id: String, val title: String)
+
     data class Found(val articles: List<Article>, val hits: List<Hit>, val errors: List<String>) {
         val isEmpty: Boolean get() = articles.isEmpty() && hits.isEmpty()
     }
@@ -41,6 +43,25 @@ class WebLookup(private val timeoutMs: Int = 7000) {
             d.getOrNull().orEmpty(),
             listOfNotNull(w.exceptionOrNull()?.let { "Википедия: ${it.message}" }, d.exceptionOrNull()?.let { "DuckDuckGo: ${it.message}" }),
         )
+    }
+
+    /** Первое обычное видео по запросу: страница поиска YouTube, запасной путь — DuckDuckGo по youtube.com. */
+    suspend fun firstYouTubeVideo(query: String): Video? {
+        val fromYouTube = safe {
+            withContext(Dispatchers.IO) {
+                val q = URLEncoder.encode(query, "UTF-8")
+                parseYouTubeResults(request("https://www.youtube.com/results?search_query=$q&hl=ru", null, cookie = "CONSENT=YES+1"))
+            }
+        }.getOrNull()
+        if (fromYouTube != null) return fromYouTube
+        val hits = safe { duckDuckGo("site:youtube.com $query", "wt-wt") }.getOrNull().orEmpty()
+        for (h in hits) {
+            val id = Regex("""[?&]v=([A-Za-z0-9_-]{11})""").find(h.url)?.groupValues?.get(1)
+                ?: Regex("""youtu\.be/([A-Za-z0-9_-]{11})""").find(h.url)?.groupValues?.get(1)
+                ?: continue
+            return Video(id, h.title.removeSuffix(" - YouTube").trim())
+        }
+        return null
     }
 
     private suspend fun <T> safe(block: suspend () -> T): Result<T> =
@@ -63,7 +84,7 @@ class WebLookup(private val timeoutMs: Int = 7000) {
 
     private fun post(url: String, form: String): String = request(url, form)
 
-    private fun request(url: String, form: String?): String {
+    private fun request(url: String, form: String?, cookie: String? = null): String {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.connectTimeout = timeoutMs
@@ -71,6 +92,7 @@ class WebLookup(private val timeoutMs: Int = 7000) {
             c.instanceFollowRedirects = true
             c.setRequestProperty("User-Agent", if (url.contains("wikipedia")) WIKI_AGENT else BROWSER_AGENT)
             c.setRequestProperty("Accept-Language", "ru,en;q=0.8")
+            if (cookie != null) c.setRequestProperty("Cookie", cookie)
             if (form != null) {
                 c.requestMethod = "POST"
                 c.doOutput = true
@@ -99,6 +121,16 @@ class WebLookup(private val timeoutMs: Int = 7000) {
         private const val BROWSER_AGENT =
             "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
         private const val WIKI_AGENT = "FotonAssistant/0.4 (Android; personal assistant)"
+
+        /** Первый videoRenderer в ytInitialData (реклама и Shorts идут другими блоками). */
+        fun parseYouTubeResults(html: String): Video? {
+            val m = Regex(""""videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"""").find(html) ?: return null
+            val tail = html.substring(m.range.last, minOf(html.length, m.range.last + 4000))
+            val title = Regex(""""title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"""").find(tail)?.groupValues?.get(1)
+                ?.let { runCatching { org.json.JSONArray("[\"$it\"]").getString(0) }.getOrDefault(it) }
+                .orEmpty()
+            return Video(m.groupValues[1], title)
+        }
 
         fun parseWikipedia(json: String): List<Article> {
             val pages = JSONObject(json).optJSONObject("query")?.optJSONObject("pages") ?: return emptyList()
@@ -154,9 +186,9 @@ class WebLookup(private val timeoutMs: Int = 7000) {
         }
 
         /** Сжатая выжимка для модели: статьи + сниппеты, не длиннее [maxChars]. */
-        fun compose(found: Found, maxChars: Int = 1800): String = buildString {
+        fun compose(found: Found, maxChars: Int = 1200): String = buildString {
             for (a in found.articles.take(2)) {
-                append("Википедия — ").append(a.title).append(": ").append(a.text.take(700)).append("\n\n")
+                append("Википедия — ").append(a.title).append(": ").append(a.text.take(500)).append("\n\n")
             }
             if (found.hits.isNotEmpty()) {
                 append("Результаты поиска:\n")
