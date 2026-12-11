@@ -148,10 +148,11 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                     optional = true,
                 )
                 Text(
-                    "Фотон советуется с Claude Code в сложных задачах и исследованиях.\n" +
+                    "Фотон советуется с Claude Code в сложных задачах и исследованиях. Под Android готовой сборки нет, " +
+                        "поэтому он ставится в маленький Debian внутри Termux (≈1 ГБ, 5–10 минут).\n" +
                         "1. Установи Termux с F-Droid или GitHub (версия из Play Маркета устарела).\n" +
-                        "2. Скопируй команду ниже, вставь в Termux и дождись конца.\n" +
-                        "3. В Termux набери claude и войди в аккаунт.\n" +
+                        "2. «Скопировать команду 1» → вставь в Termux, дождись конца — откроется Debian (строка root@localhost).\n" +
+                        "3. «Скопировать команду 2» → вставь туда же — поставится Claude Code и предложит войти: войди в аккаунт, потом /exit, потом exit.\n" +
                         "4. Настройки → Приложения → Termux → Батарея → «Без ограничений».\n" +
                         "5. Нажми «Разрешить» здесь, затем «Проверить».",
                     style = MaterialTheme.typography.bodySmall, color = FotonMuted,
@@ -159,7 +160,10 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
                         ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("termux", TERMUX_SETUP))
-                    }) { Text("Скопировать команду") }
+                    }) { Text("Скопировать команду 1") }
+                    OutlinedButton(onClick = {
+                        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("debian", DEBIAN_SETUP))
+                    }) { Text("Скопировать команду 2") }
                     if (claudeStatus == ClaudeBridge.Status.NoPermission) {
                         Button(onClick = { permLauncher.launch(ClaudeBridge.PERMISSION) }) { Text("Разрешить") }
                     }
@@ -199,5 +203,10 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
 }
 
 private const val TERMUX_SETUP =
-    "pkg update -y && pkg install -y nodejs && npm install -g @anthropic-ai/claude-code && " +
-        "mkdir -p ~/.termux && echo \"allow-external-apps=true\" >> ~/.termux/termux.properties && termux-reload-settings"
+    "pkg update -y && pkg install -y proot-distro && mkdir -p ~/.termux && " +
+        "(grep -q allow-external-apps ~/.termux/termux.properties 2>/dev/null || echo \"allow-external-apps=true\" >> ~/.termux/termux.properties) && " +
+        "termux-reload-settings && proot-distro install debian; proot-distro login debian"
+
+private const val DEBIAN_SETUP =
+    "apt update && apt install -y curl ca-certificates && curl -fsSL https://claude.ai/install.sh | bash && " +
+        "/root/.local/bin/claude --version && /root/.local/bin/claude"

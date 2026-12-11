@@ -37,14 +37,14 @@ class ClaudeBridge(private val context: Context) {
     suspend fun ask(prompt: String, timeoutMs: Long = 10 * 60_000L, allowWeb: Boolean = false): Result<String> {
         if (allowWeb) {
             // С доступом к поиску в интернете; если версия Claude Code не знает флаг — без него.
-            val r = run(arrayOf("-lc", "claude -p \"\$1\" --allowedTools WebSearch WebFetch", "foton", prompt), timeoutMs)
+            val r = run(arrayOf("-lc", "$LOCATE \$C -p \"\$1\" --allowedTools WebSearch WebFetch", "foton", prompt), timeoutMs)
             if (r.isSuccess || r.exceptionOrNull()?.message?.contains("не ответил") == true) return r
         }
-        return run(arrayOf("-lc", "claude -p \"\$1\"", "foton", prompt), timeoutMs)
+        return run(arrayOf("-lc", "$LOCATE \$C -p \"\$1\"", "foton", prompt), timeoutMs)
     }
 
-    /** Проверка установки: `claude --version`. */
-    suspend fun version(): Result<String> = run(arrayOf("-lc", "claude --version"), 60_000L)
+    /** Проверка установки: `claude --version` (в Termux или в Debian через proot-distro). */
+    suspend fun version(): Result<String> = run(arrayOf("-lc", "$LOCATE \$C --version"), 60_000L)
 
     private suspend fun run(args: Array<String>, timeoutMs: Long): Result<String> {
         when (status()) {
@@ -78,6 +78,14 @@ class ClaudeBridge(private val context: Context) {
 
     companion object {
         const val TERMUX = "com.termux"
+
+        /**
+         * Где Claude Code: прямо в Termux или, если там он не запускается (нет сборки под Android),
+         * внутри Debian, поставленного через proot-distro (официальный установщик кладёт его в ~/.local/bin).
+         */
+        private const val LOCATE =
+            "C=claude; if ! claude --version >/dev/null 2>&1; then " +
+                "if command -v proot-distro >/dev/null 2>&1; then C='proot-distro login debian -- /root/.local/bin/claude'; fi; fi;"
         const val PERMISSION = "com.termux.permission.RUN_COMMAND"
         internal const val EXTRA_ID = "foton_claude_id"
         private val counter = AtomicInteger(1000)
@@ -94,7 +102,9 @@ class ClaudeBridge(private val context: Context) {
 
         private fun explain(err: String): String = when {
             err.contains("allow-external-apps") -> "В Termux не включено allow-external-apps (см. Мастер настройки → Claude)"
-            err.contains("command not found") || err.contains("not found") -> "В Termux нет Claude Code: npm install -g @anthropic-ai/claude-code"
+            err.contains("native binary") -> "Claude Code не запускается прямо в Termux — поставь его в Debian (proot-distro), см. Мастер настройки → Claude"
+            err.contains("command not found") || err.contains("not found") || err.contains("No such file") ->
+                "Claude Code не найден ни в Termux, ни в Debian (proot-distro) — см. Мастер настройки → Claude"
             err.contains("login", ignoreCase = true) || err.contains("auth", ignoreCase = true) -> "Claude Code не авторизован: запусти `claude` в Termux и войди"
             else -> err.take(300)
         }
