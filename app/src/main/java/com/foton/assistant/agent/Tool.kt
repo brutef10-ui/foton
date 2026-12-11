@@ -3,19 +3,30 @@ package com.foton.assistant.agent
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Что Фотон делает с действием этой категории. Проверяет код до выполнения, а не модель. */
+enum class PermissionLevel(val title: String) {
+    ALLOW("Разрешено"),
+    ASK("Спрашивать"),
+    DENY("Запрещено"),
+}
+
 /**
- * Категории действий для экрана разрешений (этап 4). Проверку делает код до выполнения,
- * а не модель. null — безопасное действие (открыть экран, приложение).
+ * Категории действий для экрана разрешений. [available] = false — действий этого типа пока нет
+ * (появятся на следующих этапах), но уровень можно выставить заранее.
  */
-enum class PermissionCategory(val title: String) {
-    PAYMENTS("Оплата и покупки"),
-    DELETE("Удаление файлов, приложений, данных"),
-    MESSAGES("Сообщения, письма, звонки"),
-    SYSTEM_SETTINGS("Изменение системных настроек"),
-    INSTALL("Установка и удаление приложений"),
-    RESET("Сброс и очистка устройства"),
-    PERSONAL_DATA("Личные данные: контакты, фото, файлы"),
-    CLAUDE("Передача задач в Claude Code"),
+enum class PermissionCategory(val title: String, val hint: String, val default: PermissionLevel, val available: Boolean) {
+    OPEN_APPS("Открывать приложения", "«открой ютуб», «запусти камеру»", PermissionLevel.ALLOW, true),
+    OPEN_SETTINGS("Открывать экраны настроек", "только открыть экран, без изменений", PermissionLevel.ALLOW, true),
+    SEARCH("Поиск", "YouTube, интернет, Play Маркет, карты", PermissionLevel.ALLOW, true),
+    MEMORY("Запоминать факты обо мне", "интересы, стиль общения, просьбы «запомни»", PermissionLevel.ALLOW, true),
+    SYSTEM_SETTINGS("Менять системные настройки", "Wi‑Fi, яркость, звук и т. п.", PermissionLevel.ASK, false),
+    MESSAGES("Сообщения, письма, звонки", "отправка от твоего имени", PermissionLevel.ASK, false),
+    PERSONAL_DATA("Личные данные", "контакты, фото, файлы", PermissionLevel.ASK, false),
+    INSTALL("Установка и удаление приложений", "", PermissionLevel.ASK, false),
+    DELETE("Удаление файлов и данных", "", PermissionLevel.ASK, false),
+    PAYMENTS("Оплата и покупки", "", PermissionLevel.DENY, false),
+    RESET("Сброс и очистка устройства", "", PermissionLevel.DENY, false),
+    CLAUDE("Задачи для Claude Code", "через Termux", PermissionLevel.ASK, false),
 }
 
 /** Параметр инструмента (подмножество JSON Schema, понятное модели). */
@@ -44,7 +55,7 @@ interface Tool {
     val name: String
     val description: String
     val params: List<ToolParam>
-    val category: PermissionCategory? get() = null
+    val category: PermissionCategory
 
     /** Подпись для журнала/ленты без выполнения (проверка текстом). */
     fun describe(call: ToolCall): String = call.toString()

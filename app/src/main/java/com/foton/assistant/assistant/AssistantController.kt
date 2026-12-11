@@ -1,15 +1,23 @@
 package com.foton.assistant.assistant
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.foton.assistant.actions.AppIndex
 import com.foton.assistant.actions.Launcher
 import com.foton.assistant.agent.Agent
 import com.foton.assistant.agent.AgentResult
+import com.foton.assistant.agent.MemoryExtractor
 import com.foton.assistant.agent.OpenAppInfoTool
 import com.foton.assistant.agent.OpenAppTool
 import com.foton.assistant.agent.OpenSettingsTool
+import com.foton.assistant.agent.PermissionCategory
+import com.foton.assistant.agent.PermissionGate
+import com.foton.assistant.agent.PermissionLevel
+import com.foton.assistant.agent.RememberTool
+import com.foton.assistant.agent.SearchTool
 import com.foton.assistant.agent.ToolRegistry
 import com.foton.assistant.core.FotonSettings
 import com.foton.assistant.core.History
@@ -17,6 +25,9 @@ import com.foton.assistant.core.HistoryEntry
 import com.foton.assistant.core.Settings
 import com.foton.assistant.llm.LlmLoadInfo
 import com.foton.assistant.llm.LlmService
+import com.foton.assistant.llm.QwenPrompt
+import com.foton.assistant.memory.Fact
+import com.foton.assistant.memory.MemoryStore
 import com.foton.assistant.model.ModelManager
 import com.foton.assistant.overlay.BubbleKind
 import com.foton.assistant.overlay.OverlayManager
@@ -52,6 +63,7 @@ class AssistantController(
     private val settings: Settings,
     private val models: ModelManager,
     val history: History,
+    val memory: MemoryStore,
 ) {
     enum class Mode { SLEEP, ACTIVE }
 
@@ -62,7 +74,9 @@ class AssistantController(
         onCommand = { submit(it) },
         onEscape = { deactivate("Esc") },
         onActivity = { lastActivityAt = SystemClock.uptimeMillis() },
+        onNewDialog = { newDialog() },
     )
+    private val main = Handler(Looper.getMainLooper())
 
     private val _mode = MutableStateFlow(Mode.SLEEP)
     val mode: StateFlow<Mode> = _mode.asStateFlow()
@@ -82,13 +96,17 @@ class AssistantController(
                 OpenAppTool(appIndex, launcher),
                 OpenSettingsTool(launcher),
                 OpenAppInfoTool(appIndex, launcher),
+                SearchTool(launcher),
+                RememberTool(memory::addFact),
             ),
         ),
+        PermissionGate(settings),
     )
 
     private var session: Job? = null
     private var commands: Channel<String>? = null
     private var lastToggleAt = 0L
+    @Volatile private var refreshPrefix = false
     @Volatile private var lastActivityAt = 0L
 
     /** Ярлык, боковая кнопка, кнопка в приложении: включить или выключить. */
@@ -149,9 +167,35 @@ class AssistantController(
         ActiveService.stop(context)
         scope.launch {
             withContext(NonCancellable) {
+                extractFacts()
                 if (_mode.value == Mode.SLEEP && !textTestOpen) llm.unload()
             }
         }
+    }
+
+    /** Новый разговор: контекст беседы забыт, факты о пользователе остаются. */
+    fun newDialog() {
+        memory.clearDialog()
+        refreshPrefix = true
+        say("Новый разговор", BubbleKind.STATUS, 2500)
+    }
+
+    /** Пока модель в памяти — выписать из свежего разговора факты о пользователе. */
+    private suspend fun extractFacts() {
+        val s = settings.current
+        if (!s.autoMemory || s.permission(PermissionCategory.MEMORY) != PermissionLevel.ALLOW || !llm.isLoaded) return
+        val since = memory.extractedUntil
+        val fresh = memory.dialog.value.filter { it.time > since }
+        if (fresh.sumOf { it.userText.length } < 40) return
+        val found = runCatching {
+            llmLock.withLock { MemoryExtractor.extract(llm, fresh, memory.facts.value.map { it.text }) }
+        }.getOrElse {
+            Log.w(TAG, "fact extraction failed", it)
+            return
+        }
+        val added = found.count { memory.addFact(it, Fact.Source.AUTO) }
+        memory.extractedUntil = fresh.maxOf { it.time }
+        Log.i(TAG, "facts: found ${found.size}, new $added")
     }
 
     fun onAccessibilityConnected() {
@@ -197,7 +241,12 @@ class AssistantController(
             } else {
                 say("› $text", BubbleKind.STATUS, 0)
             }
-            val load = llmReady.await()
+            var load = llmReady.await()
+            if (load.isSuccess && refreshPrefix) {
+                // Новый разговор: подхватить свежие правила и факты (считается только их блок).
+                refreshPrefix = false
+                load = runCatching { loadLlm(settings.current) }
+            }
             if (load.isFailure) {
                 idle()
                 val why = load.exceptionOrNull()?.message ?: "ошибка"
@@ -208,12 +257,30 @@ class AssistantController(
             }
 
             _status.value = "Думаю…"
-            val result = runCatching { llmLock.withLock { agent.run(text) } }
+            val past = memory.dialogFor(System.currentTimeMillis())
+            val result = runCatching {
+                llmLock.withLock {
+                    agent.run(
+                        text,
+                        history = past,
+                        confirm = { q ->
+                            overlay.setThinking(false)
+                            val ok = overlay.ask(q)
+                            overlay.setThinking(true)
+                            ok
+                        },
+                        onPartial = { partial -> main.post { if (_mode.value == Mode.ACTIVE) overlay.showText(partial, BubbleKind.TEXT, 0) } },
+                    )
+                }
+            }
             if (_mode.value != Mode.ACTIVE) break
+            main.removeCallbacksAndMessages(null)
             idle()
             result.onSuccess { r ->
+                memory.dropOldest(r.droppedHistory)
+                memory.append(r.exchange)
                 overlay.flash(r.ok)
-                say(r.reply, if (r.ok) BubbleKind.TEXT else BubbleKind.ERROR)
+                say(r.reply, if (r.ok) BubbleKind.TEXT else BubbleKind.ERROR, 0)
                 history.add(HistoryEntry(System.currentTimeMillis(), text, r.reply, details(r), r.ok))
             }.onFailure {
                 val msg = "Ошибка модели: ${it.message}"
@@ -230,10 +297,12 @@ class AssistantController(
     }
 
     private suspend fun loadLlm(s: FotonSettings): LlmLoadInfo {
+        val block = QwenPrompt.contextBlock(s.ruleList, memory.facts.value.map { it.text })
         val info = llm.ensureLoaded(
             models.file(s.llmModel),
             LlamaParams(threads = s.llmThreads, threadsBatch = s.llmBatchThreads),
             agent.systemPrefix,
+            block,
         )
         if (info.prefixSource == PrefixSource.COMPUTED) {
             Log.i(TAG, "system prompt computed: ${info.prefixTokens} tok in ${info.prefixMs} ms (saved to disk)")
@@ -278,7 +347,7 @@ class AssistantController(
 
     data class TextRun(val result: AgentResult?, val load: LlmLoadInfo?, val error: String?)
 
-    suspend fun textCommand(text: String, dryRun: Boolean): TextRun {
+    suspend fun textCommand(text: String, dryRun: Boolean, confirm: suspend (String) -> Boolean): TextRun {
         val s = settings.current
         if (!models.isReady(s.llmModel)) return TextRun(null, null, "Языковая модель не скачана: Мастер настройки")
         return llmLock.withLock {
@@ -288,7 +357,7 @@ class AssistantController(
                 return@withLock TextRun(null, null, it.message ?: "Ошибка загрузки")
             }
             _llmStatus.value = "Думаю…"
-            val r = runCatching { agent.run(text, dryRun) }
+            val r = runCatching { agent.run(text, dryRun = dryRun, confirm = confirm) }
             _llmStatus.value = "Модель загружена"
             r.fold({ TextRun(it, load, null) }, { TextRun(null, load, it.message ?: "Ошибка генерации") })
         }

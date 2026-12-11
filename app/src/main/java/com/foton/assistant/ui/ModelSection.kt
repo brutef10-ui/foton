@@ -88,9 +88,16 @@ fun <T : ModelChoice> ModelPicker(
         else -> Unit
     }
     if (download !is DownloadState.Running) {
+        val downloadable = (selected as? com.foton.assistant.core.LlmModelChoice)?.canDownload != false
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { models.download(selected) }) { Text(if (ready) "Скачать заново" else "Скачать") }
+            if (downloadable) Button(onClick = { models.download(selected) }) { Text(if (ready) "Скачать заново" else "Скачать") }
             OutlinedButton(onClick = { fileLauncher.launch(arrayOf("*/*")) }) { Text("Выбрать файл") }
+        }
+        if (!downloadable) {
+            Text(
+                "Скачай .gguf в браузере (Q4_K_M, до ≈6 ГБ) и выбери его здесь. Шаблон чата должен быть как у Qwen3 (ChatML).",
+                style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+            )
         }
     }
 }

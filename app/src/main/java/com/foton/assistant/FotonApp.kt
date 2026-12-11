@@ -5,6 +5,7 @@ import android.content.Context
 import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.core.History
 import com.foton.assistant.core.Settings
+import com.foton.assistant.memory.MemoryStore
 import com.foton.assistant.model.ModelManager
 
 class FotonApp : Application() {
@@ -14,12 +15,15 @@ class FotonApp : Application() {
         private set
     lateinit var controller: AssistantController
         private set
+    lateinit var memory: MemoryStore
+        private set
 
     override fun onCreate() {
         super.onCreate()
         settings = Settings(this)
         models = ModelManager(this)
-        controller = AssistantController(this, settings, models, History())
+        memory = MemoryStore(this)
+        controller = AssistantController(this, settings, models, History(), memory)
         models.resume()
     }
 

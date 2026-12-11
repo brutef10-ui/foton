@@ -1,14 +1,28 @@
 package com.foton.assistant
 
+import android.content.ContextWrapper
 import com.foton.assistant.actions.AppEntry
+import com.foton.assistant.actions.AppIndex
 import com.foton.assistant.actions.AppMatcher
+import com.foton.assistant.actions.Launcher
 import com.foton.assistant.actions.SettingsScreen
+import com.foton.assistant.agent.MemoryExtractor
+import com.foton.assistant.agent.OpenAppInfoTool
+import com.foton.assistant.agent.OpenAppTool
+import com.foton.assistant.agent.OpenSettingsTool
+import com.foton.assistant.agent.PermissionCategory
+import com.foton.assistant.agent.PermissionLevel
+import com.foton.assistant.agent.RememberTool
+import com.foton.assistant.agent.SearchFallback
+import com.foton.assistant.agent.SearchTool
 import com.foton.assistant.agent.Tool
-import com.foton.assistant.agent.ToolCall
 import com.foton.assistant.agent.ToolCallParser
-import com.foton.assistant.agent.ToolParam
-import com.foton.assistant.agent.ToolResult
+import com.foton.assistant.core.FotonSettings
+import com.foton.assistant.core.PermissionCodec
 import com.foton.assistant.llm.QwenPrompt
+import com.foton.assistant.llm.QwenPrompt.Turn
+import com.foton.assistant.memory.Exchange
+import com.foton.assistant.memory.MemoryStore
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -87,41 +101,87 @@ class AgentParsingTest {
         assertTrue(broken.calls.isEmpty())
     }
 
-    private class FakeTool(override val name: String, override val params: List<ToolParam>) : Tool {
-        override val description = "тест"
-        override suspend fun execute(call: ToolCall) = ToolResult(true, "ok")
+
+    private fun realTools(): List<Tool> {
+        val ctx = ContextWrapper(null)
+        val launcher = Launcher(ctx)
+        val index = AppIndex(ctx)
+        return listOf(OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher), SearchTool(launcher), RememberTool { _, _ -> true })
     }
 
     @Test
     fun promptHasToolsAndNonThinkingSuffix() {
-        val tools = listOf(
-            FakeTool("open_app", listOf(ToolParam("name", "Название приложения"))),
-            FakeTool(
-                "open_settings",
-                listOf(
-                    ToolParam(
-                        "screen",
-                        "Какой экран: " + SettingsScreen.entries.joinToString("; ") { "${it.key} — ${it.hint}" },
-                        enum = SettingsScreen.entries.map { it.key },
-                    ),
-                ),
-            ),
-        )
+        val tools = realTools()
         val prefix = QwenPrompt.systemPrefix(tools)
         assertTrue(prefix.startsWith("<|im_start|>system\n"))
         assertTrue(prefix.endsWith("<|im_end|>\n"))
         val toolsBlock = prefix.substringAfter("<tools>\n").substringBefore("\n</tools>")
         val lines = toolsBlock.lines()
-        assertEquals(2, lines.size)
+        assertEquals(tools.size, lines.size)
         lines.forEach { JSONObject(it).getJSONObject("function").getString("name") }
 
         val suffix = QwenPrompt.suffix(listOf(QwenPrompt.Turn.User("открой ютуб")))
         assertEquals("<|im_start|>user\nоткрой ютуб<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", suffix)
 
-        // Грубая оценка длины системного промпта (рус. текст ≈ 3 символа на токен у Qwen).
         File("build").mkdirs()
         File("build/system-prompt.txt").writeText(prefix)
-        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 9000)
+        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 12000)
+    }
+
+    @Test
+    fun historyRendersAsCachedTokens() {
+        val ex = Exchange(
+            listOf(
+                Turn.User("открой ютуб"),
+                Turn.Assistant("<tool_call>\n{\"name\": \"open_app\", \"arguments\": {\"name\": \"YouTube\"}}\n</tool_call>"),
+                Turn.ToolResponses(listOf("{\"ok\":true}")),
+                Turn.Assistant("Открываю YouTube"),
+            ),
+            "Открываю YouTube", 1L,
+        )
+        val s = QwenPrompt.suffix(ex.turns + Turn.User("а теперь телегу"))
+        // Прошлый ответ — с тем же пустым <think>, что и при генерации (иначе кэш разговора не совпадёт).
+        assertTrue(s.startsWith("<|im_start|>user\nоткрой ютуб<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>"))
+        assertTrue(s.contains("<|im_start|>user\n<tool_response>\n{\"ok\":true}\n</tool_response><|im_end|>\n"))
+        assertTrue(s.endsWith("<|im_start|>user\nа теперь телегу<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        // Сохранение разговора на диск и обратно.
+        val back = MemoryStore.decode(MemoryStore.encode(ex))!!
+        assertEquals(ex.turns, back.turns)
+        assertEquals("открой ютуб", back.userText)
+
+        val block = QwenPrompt.contextBlock(listOf("Отвечай коротко"), listOf("Зовут Артём"))
+        assertTrue(block.startsWith("<|im_start|>system\n# Правила"))
+        assertTrue(block.contains("- Отвечай коротко\n") && block.contains("- Зовут Артём\n"))
+        assertEquals("", QwenPrompt.contextBlock(emptyList(), emptyList()))
+    }
+
+    @Test
+    fun searchFallbackAndRefusals() {
+        val yt = SearchFallback.detect("найди ютуберов про пиксель-арт в ютубе")!!
+        assertEquals("youtube", yt.str("where"))
+        assertEquals("ютуберов про пиксель-арт", yt.str("query"))
+        val web = SearchFallback.detect("Поищи рецепт борща")!!
+        assertEquals("web", web.str("where"))
+        assertEquals("рецепт борща", web.str("query"))
+        assertEquals("maps", SearchFallback.detect("найди кофейню рядом со мной")!!.str("where"))
+        assertNull(SearchFallback.detect("открой ютуб"))
+        assertTrue(SearchFallback.looksLikeRefusal("Извините, я не могу помочь с этим."))
+        assertTrue(!SearchFallback.looksLikeRefusal("Вот несколько каналов: ..."))
+    }
+
+    @Test
+    fun memoryFactsAndPermissions() {
+        val facts = MemoryExtractor.parse("- Зовут Артём\n- Любит пиксель-арт.\nнет\n- Пишет коротко, на «ты»")
+        assertEquals(listOf("Зовут Артём", "Любит пиксель-арт", "Пишет коротко, на «ты»"), facts)
+        assertTrue(MemoryExtractor.parse("нет").isEmpty())
+        assertTrue(MemoryStore.isDuplicate("любит пиксель арт", listOf("Любит пиксель-арт")))
+        assertTrue(!MemoryStore.isDuplicate("Зовут Артём", listOf("Любит пиксель-арт")))
+
+        val map = mapOf(PermissionCategory.SEARCH to PermissionLevel.ASK, PermissionCategory.PAYMENTS to PermissionLevel.ALLOW)
+        assertEquals(map, PermissionCodec.decode(PermissionCodec.encode(map)))
+        assertEquals(PermissionLevel.ALLOW, FotonSettings().permission(PermissionCategory.OPEN_APPS))
+        assertEquals(PermissionLevel.DENY, FotonSettings().permission(PermissionCategory.PAYMENTS))
+        assertEquals(listOf("Отвечай коротко", "На ты"), FotonSettings(rules = "- Отвечай коротко\n\n  На ты ").ruleList)
     }
 
     @Test

@@ -88,6 +88,10 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     OutlinedButton(onClick = { onNavigate(Screen.SETUP) }) { Text("Мастер настройки") }
                     OutlinedButton(onClick = { onNavigate(Screen.TEXT_TEST) }) { Text("Проверка текстом") }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(onClick = { onNavigate(Screen.MEMORY) }) { Text("Правила и память") }
+                    OutlinedButton(onClick = { onNavigate(Screen.PERMISSIONS) }) { Text("Разрешения") }
+                }
             }
         }
         item {

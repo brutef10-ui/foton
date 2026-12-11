@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,6 +44,7 @@ import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.ui.SectionCard
 import com.foton.assistant.ui.theme.FotonMuted
 import com.foton.llama.PrefixSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 
 /** Команда текстом вместо голоса: проверить, как Qwen понимает фразы, и замерить скорость. */
@@ -56,6 +58,17 @@ fun TextTestScreen(app: FotonApp, onBack: () -> Unit) {
     var dryRun by rememberSaveable { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var run by remember { mutableStateOf<AssistantController.TextRun?>(null) }
+    var question by remember { mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null) }
+
+    question?.let { (q, answer) ->
+        AlertDialog(
+            onDismissRequest = { answer.complete(false); question = null },
+            title = { Text("Разрешить?") },
+            text = { Text(q) },
+            confirmButton = { TextButton(onClick = { answer.complete(true); question = null }) { Text("Да") } },
+            dismissButton = { TextButton(onClick = { answer.complete(false); question = null }) { Text("Нет") } },
+        )
+    }
 
     DisposableEffect(Unit) {
         controller.onTextTestOpened()
@@ -69,7 +82,11 @@ fun TextTestScreen(app: FotonApp, onBack: () -> Unit) {
         if (busy || input.isBlank()) return
         busy = true
         scope.launch {
-            run = controller.textCommand(input, dryRun)
+            run = controller.textCommand(input, dryRun) { q ->
+                val d = CompletableDeferred<Boolean>()
+                question = q to d
+                d.await()
+            }
             busy = false
         }
     }
@@ -99,7 +116,7 @@ fun TextTestScreen(app: FotonApp, onBack: () -> Unit) {
                 keyboardActions = KeyboardActions(onSend = { go() }),
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("открой ютуб", "включи блютуз", "открой телегу", "настройки батареи", "сведения о хроме", "сколько будет 2+2")
+                listOf("открой ютуб", "найди ютуберов про пиксель-арт", "открой телегу", "настройки батареи", "найди кофейню рядом", "меня зовут Артём, запомни", "сколько будет 2+2")
                     .forEach { ex -> AssistChip(onClick = { input = ex }, label = { Text(ex) }) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

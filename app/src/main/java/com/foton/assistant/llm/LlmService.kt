@@ -6,6 +6,7 @@ import com.foton.llama.Generation
 import com.foton.llama.LlamaEngine
 import com.foton.llama.LlamaParams
 import com.foton.llama.PrefixSource
+import com.foton.llama.TextListener
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -13,7 +14,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
-/** Итог загрузки: сколько заняло и откуда взят системный промпт. */
+/** Итог загрузки: сколько заняло и откуда взята системная часть. */
 data class LlmLoadInfo(
     val loadMs: Long,
     val prefixSource: PrefixSource,
@@ -23,8 +24,9 @@ data class LlmLoadInfo(
 )
 
 /**
- * Qwen в отдельном потоке. Загрузка при активации, выгрузка при сне. Системный промпт
- * считается один раз и сохраняется на диск: следующие активации читают готовый KV-кэш.
+ * Qwen в отдельном потоке. Загрузка при активации, выгрузка при сне.
+ * Системная часть (инструменты) и она же вместе с правилами/фактами сохраняются на диск отдельно:
+ * поменял правила — пересчитывается только их блок, а не весь промпт.
  */
 class LlmService(private val cacheDir: File) {
     private val dispatcher: CoroutineDispatcher =
@@ -35,46 +37,63 @@ class LlmService(private val cacheDir: File) {
     private var prefixKey: String? = null
 
     val isLoaded: Boolean get() = engine != null
+    @Volatile var nCtx: Int = LlamaParams().nCtx
+        private set
+    @Volatile var prefixTokens: Int = 0
+        private set
 
-    suspend fun ensureLoaded(modelFile: File, params: LlamaParams, prefix: String): LlmLoadInfo = withContext(dispatcher) {
-        val key = "${modelFile.absolutePath}|${modelFile.length()}|${params}"
-        var e = engine
-        var loadMs = 0L
-        var reused = true
-        if (e == null || loadedKey != key) {
-            e?.close()
-            engine = null
-            prefixKey = null
-            require(modelFile.exists()) { "Нет файла модели ${modelFile.name}" }
-            val t0 = SystemClock.elapsedRealtime()
-            e = LlamaEngine.load(modelFile.absolutePath, params)
-            engine = e
-            loadedKey = key
-            loadMs = SystemClock.elapsedRealtime() - t0
-            reused = false
-            Log.i(TAG, "qwen loaded in $loadMs ms; ${LlamaEngine.systemInfo()}")
+    suspend fun ensureLoaded(modelFile: File, params: LlamaParams, staticPrefix: String, block: String): LlmLoadInfo =
+        withContext(dispatcher) {
+            val key = "${modelFile.absolutePath}|${modelFile.length()}|$params"
+            var e = engine
+            var loadMs = 0L
+            var reused = true
+            if (e == null || loadedKey != key) {
+                e?.close()
+                engine = null
+                prefixKey = null
+                require(modelFile.exists()) { "Нет файла модели ${modelFile.name}" }
+                val t0 = SystemClock.elapsedRealtime()
+                e = LlamaEngine.load(modelFile.absolutePath, params)
+                engine = e
+                loadedKey = key
+                nCtx = params.nCtx
+                loadMs = SystemClock.elapsedRealtime() - t0
+                reused = false
+                Log.i(TAG, "qwen loaded in $loadMs ms; ${LlamaEngine.systemInfo()}")
+            }
+            val full = staticPrefix + block
+            val staticFile = cacheFile(key, staticPrefix)
+            val fullFile = cacheFile(key, full)
+            val pKey = fullFile.name
+            val t1 = SystemClock.elapsedRealtime()
+            val source = when {
+                prefixKey == pKey -> PrefixSource.MEMORY
+                block.isEmpty() -> e.setPrefix(staticPrefix, staticFile)
+                fullFile.exists() -> e.setPrefix(full, fullFile)
+                else -> {
+                    // Сначала неизменная часть (с диска или считаем), затем только хвост с правилами.
+                    e.setPrefix(staticPrefix, staticFile)
+                    e.setPrefix(full, fullFile)
+                    PrefixSource.COMPUTED
+                }
+            }
+            prefixKey = pKey
+            cacheDir.listFiles()?.filter { it.name.startsWith("prefix-") && it != staticFile && it != fullFile }?.forEach { it.delete() }
+            val prefixMs = SystemClock.elapsedRealtime() - t1
+            prefixTokens = e.stats().prefixTokens
+            Log.i(TAG, "prefix $prefixTokens tok from $source in $prefixMs ms")
+            LlmLoadInfo(loadMs, source, prefixMs, prefixTokens, reused)
         }
-        val pKey = hash("$key|${QwenPrompt.VERSION}|$prefix")
-        val t1 = SystemClock.elapsedRealtime()
-        val file = File(cacheDir, "prefix-$pKey.bin")
-        val source = if (prefixKey == pKey) PrefixSource.MEMORY else e.setPrefix(prefix, file)
-        prefixKey = pKey
-        if (source == PrefixSource.COMPUTED) {
-            cacheDir.listFiles()?.filter { it.name.startsWith("prefix-") && it != file }?.forEach { it.delete() }
-        }
-        val prefixMs = SystemClock.elapsedRealtime() - t1
-        val st = e.stats()
-        Log.i(TAG, "prefix ${st.prefixTokens} tok from $source in $prefixMs ms")
-        LlmLoadInfo(loadMs, source, prefixMs, st.prefixTokens, reused)
-    }
 
-    suspend fun generate(suffix: String, maxTokens: Int, stops: List<String>): Generation = withContext(dispatcher) {
-        val e = engine ?: error("Языковая модель не загружена")
-        e.generate(suffix, maxTokens, stops)
-    }
+    suspend fun generate(suffix: String, maxTokens: Int, stops: List<String>, listener: TextListener? = null): Generation =
+        withContext(dispatcher) {
+            val e = engine ?: error("Языковая модель не загружена")
+            e.generate(suffix, maxTokens, stops, listener)
+        }
 
     suspend fun tokenCount(text: String): Int = withContext(dispatcher) {
-        engine?.tokenCount(text) ?: -1
+        engine?.tokenCount(text) ?: (text.length / 3)
     }
 
     fun abort() {
@@ -88,10 +107,14 @@ class LlmService(private val cacheDir: File) {
         prefixKey = null
     }
 
-    /** Удалить сохранённый системный промпт (после смены модели или настроек он и так не подойдёт). */
+    /** Удалить сохранённые системные части (пересчитаются при следующей загрузке). */
     fun clearCache() {
         cacheDir.listFiles()?.forEach { it.delete() }
+        prefixKey = null
     }
+
+    private fun cacheFile(key: String, text: String): File =
+        File(cacheDir, "prefix-${hash("$key|${QwenPrompt.VERSION}|$text")}.bin")
 
     private fun hash(s: String): String =
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
@@ -100,4 +123,3 @@ class LlmService(private val cacheDir: File) {
         private const val TAG = "FotonLlm"
     }
 }
-

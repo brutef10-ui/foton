@@ -5,7 +5,7 @@ import java.io.Closeable
 import java.io.File
 
 data class LlamaParams(
-    val nCtx: Int = 4096,
+    val nCtx: Int = 8192,
     val threads: Int = 4,
     val threadsBatch: Int = 8,
     val batch: Int = 512,
@@ -35,8 +35,9 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
     val isOpen: Boolean get() = handle != 0L
 
     /**
-     * Системный промпт кладётся в KV-кэш один раз. [cacheFile] — сохранённое состояние на диске:
-     * при следующем запуске промпт не пересчитывается (секунды вместо десятков секунд).
+     * Системная часть кладётся в KV-кэш один раз. [cacheFile] — сохранённое состояние на диске:
+     * при следующем запуске она не пересчитывается (секунды вместо десятков секунд). Если в кэше уже
+     * лежит начало этого текста (например, та же системная часть без правил), считается только хвост.
      */
     fun setPrefix(text: String, cacheFile: File?): PrefixSource {
         val rc = LlamaNative.nativeSetPrefix(requireHandle(), text, cacheFile?.absolutePath)
@@ -49,9 +50,13 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
         }
     }
 
-    fun generate(suffix: String, maxTokens: Int, stops: List<String> = emptyList()): Generation {
+    /**
+     * Ответ на suffix (всё после системной части). Общее начало с прошлым запросом не пересчитывается,
+     * поэтому длинный разговор не замедляет каждый ответ. [listener] получает текст по ходу генерации.
+     */
+    fun generate(suffix: String, maxTokens: Int, stops: List<String> = emptyList(), listener: TextListener? = null): Generation {
         val h = requireHandle()
-        val text = LlamaNative.nativeGenerate(h, suffix, maxTokens, stops.toTypedArray())
+        val text = LlamaNative.nativeGenerate(h, suffix, maxTokens, stops.toTypedArray(), listener)
             ?: error("Модель не смогла обработать запрос")
         return Generation(text, stats())
     }

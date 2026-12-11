@@ -8,12 +8,14 @@ import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.text.method.ScrollingMovementMethod
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -37,6 +39,7 @@ class CommandPanel(
     private val onKeystroke: () -> Unit,
     private val onTouchInside: () -> Unit,
     private val onTouchOutside: () -> Unit,
+    private val onNewDialog: () -> Unit,
 ) : LinearLayout(context) {
 
     private val dp = resources.displayMetrics.density
@@ -78,26 +81,77 @@ class CommandPanel(
         }
     }
 
+    /** «Новый разговор»: забыть контекст текущей беседы (факты о пользователе остаются). */
+    private val newDialog = TextView(context).apply {
+        text = "↺"
+        setTextColor(0xFF6E7799.toInt())
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+        val p = (8 * dp).toInt()
+        setPadding(p, p, 0, p)
+        contentDescription = "Новый разговор"
+        tooltipText = "Новый разговор"
+        setOnClickListener { onNewDialog() }
+    }
+
     private val inputRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         background = inputFrame
         val p = (14 * dp).toInt()
-        setPadding(p, 0, p, 0)
+        setPadding(p, 0, (10 * dp).toInt(), 0)
         addView(prompt, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(input, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(newDialog, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
     }
 
-    private val reply = TextView(context).apply {
-        background = replyFrame
+    private val replyText = TextView(context).apply {
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        val p = (12 * dp).toInt()
-        setPadding(p, (9 * dp).toInt(), p, (10 * dp).toInt())
-        maxLines = 12
+        maxLines = 16
+        isVerticalScrollBarEnabled = true
+        movementMethod = ScrollingMovementMethod()
         setLineSpacing(0f, 1.1f)
+    }
+
+    private fun button(label: String, onClick: () -> Unit) = Button(context).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        background = GradientDrawable().apply {
+            setColor(0xFF1C2546.toInt())
+            cornerRadius = 4 * dp
+        }
+        minHeight = 0
+        minimumHeight = 0
+        val p = (12 * dp).toInt()
+        setPadding(p, (6 * dp).toInt(), p, (6 * dp).toInt())
+        setOnClickListener { onClick() }
+    }
+
+    private var pendingAnswer: ((Boolean) -> Unit)? = null
+    private val yes = button("Да · Enter") { answer(true) }
+    private val no = button("Нет · Esc") { answer(false) }
+    private val askRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.END
+        setPadding(0, (8 * dp).toInt(), 0, 0)
+        addView(no, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * dp).toInt() })
+        addView(yes, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         visibility = GONE
     }
+
+    private val reply = LinearLayout(context).apply {
+        orientation = VERTICAL
+        background = replyFrame
+        val p = (12 * dp).toInt()
+        setPadding(p, (9 * dp).toInt(), p, (10 * dp).toInt())
+        addView(replyText, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(askRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        visibility = GONE
+    }
+
+    val asking: Boolean get() = pendingAnswer != null
 
     /** Ответ над строкой ввода (круг внизу экрана) или под ней (круг вверху). */
     var replyAbove = true
@@ -126,7 +180,9 @@ class CommandPanel(
         input.setOnEditorActionListener { _, actionId, event ->
             val enter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER
             if (actionId == EditorInfo.IME_ACTION_SEND || enter) {
-                if (event == null || event.action == KeyEvent.ACTION_DOWN) submit()
+                if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                    if (asking && input.text.isNullOrBlank()) answer(true) else submit()
+                }
                 true
             } else {
                 false
@@ -135,7 +191,7 @@ class CommandPanel(
         input.setOnKeyListener { _, keyCode, e ->
             if (e.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener keyCode == KeyEvent.KEYCODE_ESCAPE
             when (keyCode) {
-                KeyEvent.KEYCODE_ESCAPE -> { onEscape(); true }
+                KeyEvent.KEYCODE_ESCAPE -> { if (asking) answer(false) else onEscape(); true }
                 KeyEvent.KEYCODE_DPAD_UP -> { recall(+1); true }
                 KeyEvent.KEYCODE_DPAD_DOWN -> { recall(-1); true }
                 KeyEvent.KEYCODE_NUMPAD_ENTER -> { submit(); true }
@@ -174,14 +230,44 @@ class CommandPanel(
     }
 
     fun showReply(text: String, kind: BubbleKind) {
-        reply.text = text
+        val atBottom = !replyText.canScrollVertically(1)
+        replyText.text = text
         replyFrame.setStroke((1.5f * dp).toInt().coerceAtLeast(2), kind.color)
         reply.background = replyFrame
-        reply.setTextColor(if (kind == BubbleKind.STATUS) 0xFFB9C0DA.toInt() else Color.WHITE)
+        replyText.setTextColor(if (kind == BubbleKind.STATUS) 0xFFB9C0DA.toInt() else Color.WHITE)
+        if (!asking) askRow.visibility = GONE
         reply.visibility = VISIBLE
+        // Текст идёт потоком — держим прокрутку внизу, если пользователь не листал выше.
+        if (atBottom) replyText.post {
+            val layout = replyText.layout ?: return@post
+            val bottom = layout.getLineTop(replyText.lineCount) - replyText.height + replyText.totalPaddingTop + replyText.totalPaddingBottom
+            replyText.scrollTo(0, bottom.coerceAtLeast(0))
+        } else Unit
+    }
+
+    /** Вопрос «Да/Нет» (действие из категории «Спрашивать»). */
+    fun ask(question: String, onAnswer: (Boolean) -> Unit) {
+        pendingAnswer = onAnswer
+        replyText.scrollTo(0, 0)
+        showReply(question, BubbleKind.TEXT)
+        askRow.visibility = VISIBLE
+    }
+
+    private fun answer(value: Boolean) {
+        val cb = pendingAnswer ?: return
+        pendingAnswer = null
+        askRow.visibility = GONE
+        cb(value)
+    }
+
+    /** Снять вопрос без ответа (Фотон выключается). */
+    fun cancelAsk() {
+        answer(false)
     }
 
     fun clearReply() {
+        if (asking) return
+        replyText.scrollTo(0, 0)
         reply.visibility = GONE
     }
 

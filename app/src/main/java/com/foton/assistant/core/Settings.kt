@@ -2,6 +2,8 @@ package com.foton.assistant.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.foton.assistant.agent.PermissionCategory
+import com.foton.assistant.agent.PermissionLevel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +38,11 @@ enum class LlmModelChoice(
 ) : ModelChoice {
     QWEN3_8B("Qwen3 8B, Q4_K_M (≈5 ГБ) — основная", "Qwen3-8B-Q4_K_M.gguf", 5_027_783_488L, "Qwen/Qwen3-8B-GGUF"),
     QWEN3_4B("Qwen3 4B, Q4_K_M (≈2,5 ГБ) — запасная: быстрее, но проще", "Qwen3-4B-Q4_K_M.gguf", 2_497_280_256L, "Qwen/Qwen3-4B-GGUF"),
+    /** Любой GGUF с шаблоном Qwen3 / ChatML (например, дообученный вариант) — только через «Выбрать файл». */
+    CUSTOM("Своя модель (файл GGUF, совместимый с Qwen3)", "custom.gguf", 500_000_000L, ""),
     ;
+
+    val canDownload: Boolean get() = repo.isNotEmpty()
 
     override val url: String get() = "https://huggingface.co/$repo/resolve/main/$fileName"
     override val kind: ModelKind get() = ModelKind.LLM
@@ -54,8 +60,36 @@ data class FotonSettings(
     /** Потоки генерации (по одному токену) и обработки промпта. */
     val llmThreads: Int = 4,
     val llmBatchThreads: Int = 8,
+    /** Правила пользователя: по одному на строку, идут в системную часть промпта. */
+    val rules: String = "",
+    val permissions: Map<PermissionCategory, PermissionLevel> = emptyMap(),
+    /** Выписывать факты о пользователе из разговора, когда Фотон засыпает. */
+    val autoMemory: Boolean = true,
     val setupDone: Boolean = false,
-)
+) {
+    fun permission(c: PermissionCategory): PermissionLevel = permissions[c] ?: c.default
+
+    val ruleList: List<String>
+        get() = rules.lines().map { it.trim().removePrefix("-").removePrefix("•").trim() }.filter { it.isNotEmpty() }
+}
+
+/** «OPEN_APPS=ALLOW;SEARCH=ASK» ⇄ карта уровней. */
+object PermissionCodec {
+    fun encode(map: Map<PermissionCategory, PermissionLevel>): String =
+        map.entries.sortedBy { it.key.ordinal }.joinToString(";") { "${it.key.name}=${it.value.name}" }
+
+    fun decode(s: String?): Map<PermissionCategory, PermissionLevel> {
+        if (s.isNullOrBlank()) return emptyMap()
+        val out = LinkedHashMap<PermissionCategory, PermissionLevel>()
+        for (part in s.split(';')) {
+            val (k, v) = part.split('=').takeIf { it.size == 2 } ?: continue
+            val c = runCatching { PermissionCategory.valueOf(k.trim()) }.getOrNull() ?: continue
+            val l = runCatching { PermissionLevel.valueOf(v.trim()) }.getOrNull() ?: continue
+            out[c] = l
+        }
+        return out
+    }
+}
 
 /** Настройки в SharedPreferences, наружу — StateFlow. */
 class Settings(context: Context) {
@@ -82,6 +116,9 @@ class Settings(context: Context) {
             llmModel = enumOr(prefs.getString("llmModel", null), d.llmModel),
             llmThreads = prefs.getInt("llmThreads", d.llmThreads),
             llmBatchThreads = prefs.getInt("llmBatchThreads", d.llmBatchThreads),
+            rules = prefs.getString("rules", d.rules) ?: "",
+            permissions = PermissionCodec.decode(prefs.getString("permissions", null)),
+            autoMemory = prefs.getBoolean("autoMemory", d.autoMemory),
             setupDone = prefs.getBoolean("setupDone", d.setupDone),
         )
     }
@@ -97,6 +134,9 @@ class Settings(context: Context) {
             .putString("llmModel", s.llmModel.name)
             .putInt("llmThreads", s.llmThreads)
             .putInt("llmBatchThreads", s.llmBatchThreads)
+            .putString("rules", s.rules)
+            .putString("permissions", PermissionCodec.encode(s.permissions))
+            .putBoolean("autoMemory", s.autoMemory)
             .putBoolean("setupDone", s.setupDone)
             .apply()
     }

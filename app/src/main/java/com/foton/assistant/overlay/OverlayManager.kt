@@ -16,6 +16,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import com.foton.assistant.core.OverlayCorner
 import com.foton.assistant.core.Settings as FotonSettingsStore
 import kotlin.math.abs
@@ -39,6 +41,7 @@ class OverlayManager(
     private val onCommand: (String) -> Unit,
     private val onEscape: () -> Unit,
     private val onActivity: () -> Unit,
+    private val onNewDialog: () -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private var accessibility: AccessibilityService? = null
@@ -147,6 +150,18 @@ class OverlayManager(
         if (durationMs > 0) main.postDelayed(hideReply, durationMs)
     }
 
+    /** Вопрос «Да/Нет» у поля. Нет окна — ответ «нет». */
+    suspend fun ask(question: String): Boolean {
+        val p = panel ?: return false
+        main.removeCallbacks(hideReply)
+        focusInput()
+        return suspendCancellableCoroutine { cont ->
+            p.ask(question) { ok -> if (cont.isActive) cont.resume(ok) }
+            relayoutPanel()
+            cont.invokeOnCancellation { main.post { panel?.cancelAsk() } }
+        }
+    }
+
     /** Забрать клавиатуру в поле (появление, касание поля, повтор сочетания). */
     fun focusInput() {
         val p = panel ?: return
@@ -206,6 +221,7 @@ class OverlayManager(
             },
             onTouchInside = { focusInput() },
             onTouchOutside = { releaseInput() },
+            onNewDialog = onNewDialog,
         )
         val params = WindowManager.LayoutParams(
             panelWidthPx(manager), WindowManager.LayoutParams.WRAP_CONTENT, orb.type,
@@ -333,6 +349,7 @@ class OverlayManager(
         main.removeCallbacks(hideReply)
         main.removeCallbacks(restoreAccent)
         val view = panel ?: return
+        view.cancelAsk()
         runCatching {
             view.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(view.windowToken, 0)
         }

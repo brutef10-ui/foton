@@ -154,7 +154,7 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                         RadioButton(selected = s.llmModel == m, onClick = null)
                         Column(Modifier.padding(start = 8.dp)) {
                             Text(m.title)
-                            if (!app.models.isReady(m)) Text("не скачана — Мастер настройки → шаг 6", style = MaterialTheme.typography.bodySmall, color = FotonMuted)
+                            if (!app.models.isReady(m)) Text("не скачана — Мастер настройки → шаг 4", style = MaterialTheme.typography.bodySmall, color = FotonMuted)
                         }
                     }
                 }

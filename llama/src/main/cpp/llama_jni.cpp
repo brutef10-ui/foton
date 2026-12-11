@@ -39,7 +39,8 @@ struct Llm {
     llama_batch_ext *batch = nullptr;
     llama_sampler *smpl = nullptr;
     int n_batch = 512;
-    std::vector<llama_token> prefix; // токены системного промпта, лежащие в KV-кэше с позиции 0
+    std::vector<llama_token> prefix; // токены системной части (начало каждого запроса)
+    std::vector<llama_token> kv;     // токены, которые сейчас лежат в KV-кэше с позиции 0
     std::atomic<bool> abort{false};
     Stats stats;
 };
@@ -139,6 +140,50 @@ bool ends_with_any(const std::string &text, const std::vector<std::string> &stop
     return false;
 }
 
+// Кладёт tokens в KV-кэш, переиспользуя общее начало с тем, что уже там лежит
+// (системная часть, правила, прошлые реплики разговора). Пересчитывается только новый хвост.
+// logits_last — нужны логиты последнего токена (для генерации): тогда хотя бы один токен считается.
+// Возвращает 0 при успехе, 2 — прервано, иное — ошибка.
+int ensure(Llm *s, const std::vector<llama_token> &tokens, bool logits_last) {
+    llama_memory_t mem = llama_get_memory(s->ctx);
+    size_t lcp = 0;
+    while (lcp < s->kv.size() && lcp < tokens.size() && s->kv[lcp] == tokens[lcp]) ++lcp;
+    if (logits_last && lcp == tokens.size() && lcp > 0) --lcp;
+    if (lcp < s->kv.size()) {
+        if (!llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1)) {
+            llama_memory_clear(mem, true);
+            lcp = 0;
+        }
+        s->kv.resize(lcp);
+    }
+    if (lcp == tokens.size()) return 0;
+    std::vector<llama_token> rest(tokens.begin() + (long) lcp, tokens.end());
+    const int rc = eval_tokens(s, rest, (int) lcp, logits_last);
+    if (rc != 0) {
+        llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1);
+        return rc;
+    }
+    s->kv.insert(s->kv.end(), rest.begin(), rest.end());
+    return 0;
+}
+
+// Длина начала строки, не обрывающего многобайтный символ UTF-8 (для показа текста по ходу генерации).
+size_t utf8_complete(const std::string &t) {
+    size_t n = t.size();
+    size_t i = n;
+    int back = 0;
+    while (i > 0 && back < 4) {
+        const unsigned char c = (unsigned char) t[i - 1];
+        if ((c & 0xC0) != 0x80) { // начало символа
+            const int need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+            return (back + 1 >= need) ? n : i - 1;
+        }
+        --i;
+        ++back;
+    }
+    return n;
+}
+
 } // namespace
 
 extern "C" {
@@ -173,11 +218,21 @@ Java_com_foton_llama_LlamaNative_nativeLoad(JNIEnv *env, jclass, jstring jpath, 
     cp.n_seq_max = 1;
     cp.n_threads = nThreads > 0 ? nThreads : 4;
     cp.n_threads_batch = nThreadsBatch > 0 ? nThreadsBatch : 8;
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    // KV-кэш в q8_0 (вдвое меньше памяти при длинном разговоре); квантованному V нужен flash attention.
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
     cp.no_perf = true;
     cp.abort_callback = abort_cb;
     cp.abort_callback_data = s;
     s->ctx = llama_init_from_model(model, cp);
+    if (!s->ctx) {
+        LOGW("q8_0 KV + flash attention refused, falling back to f16");
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp.type_k = GGML_TYPE_F16;
+        cp.type_v = GGML_TYPE_F16;
+        s->ctx = llama_init_from_model(model, cp);
+    }
     if (!s->ctx) {
         LOGW("failed to create context");
         llama_model_free(model);
@@ -233,25 +288,27 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
     const std::string cache = jstr(env, jcache);
     std::vector<llama_token> tokens = tokenize(s->vocab, text, true);
     if (tokens.empty()) return -2;
-    if ((int) tokens.size() + 256 > (int) llama_n_ctx(s->ctx)) return -3;
+    if ((int) tokens.size() + 512 > (int) llama_n_ctx(s->ctx)) return -3;
 
     llama_memory_t mem = llama_get_memory(s->ctx);
     int source = 0;
-    if (tokens == s->prefix) {
+    const bool in_memory = s->kv.size() >= tokens.size() && std::equal(tokens.begin(), tokens.end(), s->kv.begin());
+    if (in_memory) {
         source = 2;
     } else {
-        s->prefix.clear();
-        llama_memory_clear(mem, true);
         bool loaded = false;
         if (!cache.empty()) {
             FILE *f = std::fopen(cache.c_str(), "rb");
             if (f) {
                 std::fclose(f);
+                llama_memory_clear(mem, true);
+                s->kv.clear();
                 std::vector<llama_token> saved(tokens.size() + 16);
                 size_t n_saved = 0;
                 size_t rd = llama_state_seq_load_file(s->ctx, cache.c_str(), 0, saved.data(), saved.size(), &n_saved);
                 if (rd > 0 && n_saved == tokens.size() && std::equal(tokens.begin(), tokens.end(), saved.begin())) {
                     loaded = true;
+                    s->kv = tokens;
                 } else {
                     llama_memory_clear(mem, true);
                     std::remove(cache.c_str());
@@ -261,9 +318,9 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
         if (loaded) {
             source = 1;
         } else {
-            int rc = eval_tokens(s, tokens, 0, false);
+            // Общее начало (например, системная часть без правил) переиспользуется.
+            int rc = ensure(s, tokens, false);
             if (rc != 0) {
-                llama_memory_clear(mem, true);
                 LOGW("prefix eval failed: %d", rc);
                 return rc == 2 ? -10 : -4;
             }
@@ -271,8 +328,8 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
                 llama_state_seq_save_file(s->ctx, cache.c_str(), 0, tokens.data(), tokens.size());
             }
         }
-        s->prefix = tokens;
     }
+    s->prefix = tokens;
     s->stats.prefix_tokens = (int) tokens.size();
     s->stats.prefix_source = source;
     s->stats.prefix_ms = ms_since(t0);
@@ -286,7 +343,7 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
  */
 JNIEXPORT jstring JNICALL
 Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, jstring jsuffix, jint maxTokens,
-                                                jobjectArray jstops) {
+                                                jobjectArray jstops, jobject listener) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return nullptr;
     s->abort.store(false);
@@ -303,35 +360,38 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
             env->DeleteLocalRef(js);
         }
     }
-
-    llama_memory_t mem = llama_get_memory(s->ctx);
-    const int n_prefix = (int) s->prefix.size();
-    // Всё после системного промпта — от прошлой команды, убираем.
-    if (!llama_memory_seq_rm(mem, 0, n_prefix, -1)) {
-        llama_memory_clear(mem, true);
-        s->prefix.clear();
-        return nullptr;
+    jmethodID onText = nullptr;
+    if (listener) {
+        jclass cls = env->GetObjectClass(listener);
+        onText = env->GetMethodID(cls, "onText", "(Ljava/lang/String;)V");
+        env->DeleteLocalRef(cls);
+        if (!onText) env->ExceptionClear();
     }
 
     auto t0 = Clock::now();
-    const std::string suffix = from_jstring_utf8(env, jsuffix);
-    std::vector<llama_token> tokens = tokenize(s->vocab, suffix, false);
+    std::vector<llama_token> tokens = s->prefix;
+    const std::vector<llama_token> tail = tokenize(s->vocab, from_jstring_utf8(env, jsuffix), false);
+    tokens.insert(tokens.end(), tail.begin(), tail.end());
     const int n_ctx = (int) llama_n_ctx(s->ctx);
-    if (n_prefix + (int) tokens.size() + 8 >= n_ctx) {
-        LOGW("prompt too long: %d + %zu", n_prefix, tokens.size());
+    if ((int) tokens.size() + 8 >= n_ctx) {
+        LOGW("prompt too long: %zu", tokens.size());
         return nullptr;
     }
-    int rc = eval_tokens(s, tokens, n_prefix, true);
-    st.prompt_tokens = (int) tokens.size();
+    const size_t before = s->kv.size();
+    size_t reuse = 0;
+    while (reuse < before && reuse < tokens.size() && s->kv[reuse] == tokens[reuse]) ++reuse;
+    int rc = ensure(s, tokens, true);
+    st.prompt_tokens = (int) (tokens.size() - std::min(reuse, tokens.size() - 1));
     st.prompt_ms = ms_since(t0);
     if (rc != 0) {
-        LOGW("suffix eval failed: %d", rc);
+        LOGW("prompt eval failed: %d", rc);
         return nullptr;
     }
 
     llama_sampler_reset(s->smpl);
     std::string out;
-    int pos = n_prefix + (int) tokens.size();
+    size_t sent = 0;
+    int pos = (int) tokens.size();
     const int limit = std::min((int) maxTokens, n_ctx - pos - 1);
     auto t1 = Clock::now();
     for (int i = 0; i < limit; ++i) {
@@ -347,7 +407,21 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
         }
         std::vector<llama_token> one{t};
         if (eval_tokens(s, one, pos, true) != 0) break;
+        s->kv.push_back(t);
         pos++;
+        if (onText) {
+            const size_t n = utf8_complete(out);
+            if (n > sent) {
+                sent = n;
+                jstring js = to_jstring(env, out.substr(0, n));
+                env->CallVoidMethod(listener, onText, js);
+                env->DeleteLocalRef(js);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    onText = nullptr;
+                }
+            }
+        }
     }
     st.gen_ms = ms_since(t1);
     return to_jstring(env, out);
