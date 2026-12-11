@@ -16,8 +16,15 @@ import com.foton.assistant.agent.OpenSettingsTool
 import com.foton.assistant.agent.PermissionCategory
 import com.foton.assistant.agent.PermissionGate
 import com.foton.assistant.agent.PermissionLevel
+import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.RememberTool
 import com.foton.assistant.agent.SearchTool
+import com.foton.assistant.agent.WebLookupTool
+import com.foton.assistant.actions.ScreenReader
+import com.foton.assistant.core.DraftModelChoice
+import com.foton.assistant.net.WebLookup
+import com.foton.assistant.service.FotonAccessibilityService
 import com.foton.assistant.agent.ToolRegistry
 import com.foton.assistant.core.FotonSettings
 import com.foton.assistant.core.History
@@ -97,6 +104,10 @@ class AssistantController(
                 OpenSettingsTool(launcher),
                 OpenAppInfoTool(appIndex, launcher),
                 SearchTool(launcher),
+                WebLookupTool(WebLookup()),
+                ReadScreenTool {
+                    withContext(Dispatchers.Default) { FotonAccessibilityService.instance?.let { ScreenReader.read(it) } }
+                },
                 RememberTool(memory::addFact),
             ),
         ),
@@ -263,6 +274,8 @@ class AssistantController(
                     agent.run(
                         text,
                         history = past,
+                        think = settings.current.thinkTasks && Fallbacks.isTask(text),
+                        onStatus = { st -> if (_mode.value == Mode.ACTIVE) overlay.showText(st, BubbleKind.STATUS, 0) },
                         confirm = { q ->
                             overlay.setThinking(false)
                             val ok = overlay.ask(q)
@@ -303,6 +316,7 @@ class AssistantController(
             LlamaParams(threads = s.llmThreads, threadsBatch = s.llmBatchThreads),
             agent.systemPrefix,
             block,
+            draftFile = if (s.speculative && models.isReady(DraftModelChoice.QWEN3_06B)) models.file(DraftModelChoice.QWEN3_06B) else null,
         )
         if (info.prefixSource == PrefixSource.COMPUTED) {
             Log.i(TAG, "system prompt computed: ${info.prefixTokens} tok in ${info.prefixMs} ms (saved to disk)")
@@ -312,7 +326,10 @@ class AssistantController(
 
     private fun details(r: AgentResult): String = buildString {
         append("Qwen ${r.llmMs} мс (${r.promptTokens}+${r.genTokens} ток")
-        r.stats.lastOrNull()?.let { if (it.genTokens > 0) append(", %.1f ток/с".format(it.tokensPerSecond)) }
+        val genMs = r.stats.sumOf { it.genMs }
+        if (r.genTokens > 0 && genMs > 0) append(", %.1f ток/с".format(r.genTokens * 1000.0 / genMs))
+        if (r.drafted > 0) append(", ускоритель угадал ${r.accepted * 100 / r.drafted}%")
+        if (r.thought) append(", размышлял")
         append(")")
         for (st in r.steps) append("\n• ").append(st.description).append(if (st.result.ok) "" else " ✗")
     }
@@ -357,7 +374,9 @@ class AssistantController(
                 return@withLock TextRun(null, null, it.message ?: "Ошибка загрузки")
             }
             _llmStatus.value = "Думаю…"
-            val r = runCatching { agent.run(text, dryRun = dryRun, confirm = confirm) }
+            val r = runCatching {
+                agent.run(text, dryRun = dryRun, think = s.thinkTasks && Fallbacks.isTask(text), confirm = confirm)
+            }
             _llmStatus.value = "Модель загружена"
             r.fold({ TextRun(it, load, null) }, { TextRun(null, load, it.message ?: "Ошибка генерации") })
         }

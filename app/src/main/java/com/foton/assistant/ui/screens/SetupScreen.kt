@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.foton.assistant.FotonApp
 import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.core.Hotkey
+import com.foton.assistant.core.DraftModelChoice
 import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.service.FotonAccessibilityService
 import com.foton.assistant.ui.ModelPicker
@@ -110,7 +111,18 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 )
             }
 
-            SectionCard("5. Без клавиатуры (по желанию)") {
+            SectionCard("5. Ускоритель (по желанию, ≈0,64 ГБ)") {
+                ModelPicker(
+                    models = app.models,
+                    choices = DraftModelChoice.entries,
+                    selected = DraftModelChoice.QWEN3_06B,
+                    onSelect = {},
+                    note = "Маленькая модель той же семьи подсказывает слова, Qwen3 8B их проверяет одним проходом. " +
+                        "Ответы те же, слово в слово, а приходят обычно в 1,5–2 раза быстрее.",
+                )
+            }
+
+            SectionCard("6. Без клавиатуры (по желанию)") {
                 Text(
                     "• Ярлык «Фотон вкл/выкл» на рабочем столе.\n" +
                         "• Боковая кнопка: Доп. функции → Боковая кнопка → Двойное нажатие → Открыть приложение → «Фотон вкл/выкл».\n" +
@@ -120,12 +132,12 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 OutlinedButton(onClick = { SystemAccess.openDefaultAssistant(ctx) }) { Text("Цифровой помощник") }
             }
 
-            SectionCard("6. Запасной оверлей (по желанию)") {
+            SectionCard("7. Запасной оверлей (по желанию)") {
                 StatusLine(overlayOk, if (overlayOk) "Разрешено «Поверх других приложений»" else "Нужно, только если служба спец. возможностей выключена", optional = true)
                 if (!overlayOk) OutlinedButton(onClick = { SystemAccess.openOverlaySettings(ctx) }) { Text("Разрешить") }
             }
 
-            SectionCard("7. Проверка") {
+            SectionCard("8. Проверка") {
                 val active = mode == AssistantController.Mode.ACTIVE
                 StatusLine(active, if (active) "Фотон активен. Напиши в поле у круга «открой ютуб» или «настройки блютуза» и нажми Enter." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
             }

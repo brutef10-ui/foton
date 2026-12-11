@@ -1,4 +1,6 @@
-// JNI-мост Фотона к llama.cpp: модель, контекст, кэш системного промпта (в памяти и на диске), генерация.
+// JNI-мост Фотона к llama.cpp: модель, контекст, кэш системной части (в памяти и на диске),
+// переиспользование общего начала запросов (история разговора), жадная генерация и
+// спекулятивное декодирование с маленькой моделью-черновиком (ответ тот же, быстрее).
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
@@ -30,17 +32,38 @@ struct Stats {
     int prefix_tokens = 0;
     int prefix_source = 0; // 0 — посчитан сейчас, 1 — из файла, 2 — уже был в памяти
     double prefix_ms = 0;
+    int drafted = 0;  // токенов предложено черновиком
+    int accepted = 0; // из них совпало с основной моделью
+};
+
+/** Модель с контекстом и списком токенов, лежащих в её KV-кэше с позиции 0. */
+struct Side {
+    llama_model *model = nullptr;
+    llama_context *ctx = nullptr;
+    llama_batch_ext *batch = nullptr;
+    std::vector<llama_token> kv;
+    int n_batch = 512;
+
+    bool ok() const { return ctx != nullptr; }
+
+    void free_all() {
+        if (batch) llama_batch_ext_free(batch);
+        if (ctx) llama_free(ctx);
+        if (model) llama_model_free(model);
+        batch = nullptr;
+        ctx = nullptr;
+        model = nullptr;
+        kv.clear();
+    }
 };
 
 struct Llm {
-    llama_model *model = nullptr;
-    llama_context *ctx = nullptr;
+    Side t; // основная модель
+    Side d; // черновик (может отсутствовать)
     const llama_vocab *vocab = nullptr;
-    llama_batch_ext *batch = nullptr;
-    llama_sampler *smpl = nullptr;
-    int n_batch = 512;
+    int n_vocab = 0;
+    int draft_k = 5;
     std::vector<llama_token> prefix; // токены системной части (начало каждого запроса)
-    std::vector<llama_token> kv;     // токены, которые сейчас лежат в KV-кэше с позиции 0
     std::atomic<bool> abort{false};
     Stats stats;
 };
@@ -111,23 +134,70 @@ std::string piece(const llama_vocab *vocab, llama_token t) {
     return big;
 }
 
-// Прогоняет токены через модель кусками по n_batch, начиная с позиции pos0.
-// Логиты нужны только у последнего токена (если want_logits). Возвращает 0 при успехе.
-int eval_tokens(Llm *s, const std::vector<llama_token> &tokens, int pos0, bool want_logits) {
+enum class Logits { NONE, LAST, ALL };
+
+// Прогоняет токены через модель кусками по n_batch, начиная с позиции pos0. Возвращает 0 при успехе.
+int eval_tokens(Side &s, const std::vector<llama_token> &tokens, int pos0, Logits logits) {
     const int n = (int) tokens.size();
-    for (int i = 0; i < n; i += s->n_batch) {
-        const int m = std::min(s->n_batch, n - i);
-        llama_batch_ext_clear(s->batch);
+    for (int i = 0; i < n; i += s.n_batch) {
+        const int m = std::min(s.n_batch, n - i);
+        llama_batch_ext_clear(s.batch);
         for (int j = 0; j < m; ++j) {
-            const int32_t idx = llama_batch_ext_add_token(s->batch, 0, tokens[(size_t) (i + j)]);
+            const int32_t idx = llama_batch_ext_add_token(s.batch, 0, tokens[(size_t) (i + j)]);
             const llama_pos pos = pos0 + i + j;
-            llama_batch_ext_set_pos(s->batch, idx, &pos);
-            if (want_logits && i + j == n - 1) llama_batch_ext_set_output_logits(s->batch, idx, true);
+            llama_batch_ext_set_pos(s.batch, idx, &pos);
+            const bool want = logits == Logits::ALL || (logits == Logits::LAST && i + j == n - 1);
+            if (want) llama_batch_ext_set_output_logits(s.batch, idx, true);
         }
-        const int rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
+        const int rc = llama_process(s.ctx, LLAMA_PROCESS_TYPE_DECODE, s.batch);
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+// Кладёт tokens в KV-кэш, переиспользуя общее начало с тем, что уже там лежит
+// (системная часть, правила, прошлые реплики разговора). Пересчитывается только новый хвост.
+// logits_last — нужны логиты последнего токена: тогда хотя бы один токен считается.
+int ensure(Side &s, const std::vector<llama_token> &tokens, bool logits_last) {
+    llama_memory_t mem = llama_get_memory(s.ctx);
+    size_t lcp = 0;
+    while (lcp < s.kv.size() && lcp < tokens.size() && s.kv[lcp] == tokens[lcp]) ++lcp;
+    if (logits_last && lcp == tokens.size() && lcp > 0) --lcp;
+    if (lcp < s.kv.size()) {
+        if (!llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1)) {
+            llama_memory_clear(mem, true);
+            lcp = 0;
+        }
+        s.kv.resize(lcp);
+    }
+    if (lcp == tokens.size()) return 0;
+    std::vector<llama_token> rest(tokens.begin() + (long) lcp, tokens.end());
+    const int rc = eval_tokens(s, rest, (int) lcp, logits_last ? Logits::LAST : Logits::NONE);
+    if (rc != 0) {
+        llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1);
+        return rc;
+    }
+    s.kv.insert(s.kv.end(), rest.begin(), rest.end());
+    return 0;
+}
+
+// Убрать из KV всё начиная с позиции n.
+void truncate(Side &s, size_t n) {
+    if (s.kv.size() <= n) return;
+    if (!llama_memory_seq_rm(llama_get_memory(s.ctx), 0, (llama_pos) n, -1)) {
+        llama_memory_clear(llama_get_memory(s.ctx), true);
+        s.kv.clear();
+        return;
+    }
+    s.kv.resize(n);
+}
+
+llama_token argmax(llama_context *ctx, int32_t idx, int n_vocab) {
+    const float *logits = llama_get_logits_ith(ctx, idx);
+    if (!logits) return -1;
+    int best = 0;
+    for (int i = 1; i < n_vocab; ++i) if (logits[i] > logits[best]) best = i;
+    return best;
 }
 
 bool ends_with_any(const std::string &text, const std::vector<std::string> &stops, size_t &cut) {
@@ -140,33 +210,6 @@ bool ends_with_any(const std::string &text, const std::vector<std::string> &stop
     return false;
 }
 
-// Кладёт tokens в KV-кэш, переиспользуя общее начало с тем, что уже там лежит
-// (системная часть, правила, прошлые реплики разговора). Пересчитывается только новый хвост.
-// logits_last — нужны логиты последнего токена (для генерации): тогда хотя бы один токен считается.
-// Возвращает 0 при успехе, 2 — прервано, иное — ошибка.
-int ensure(Llm *s, const std::vector<llama_token> &tokens, bool logits_last) {
-    llama_memory_t mem = llama_get_memory(s->ctx);
-    size_t lcp = 0;
-    while (lcp < s->kv.size() && lcp < tokens.size() && s->kv[lcp] == tokens[lcp]) ++lcp;
-    if (logits_last && lcp == tokens.size() && lcp > 0) --lcp;
-    if (lcp < s->kv.size()) {
-        if (!llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1)) {
-            llama_memory_clear(mem, true);
-            lcp = 0;
-        }
-        s->kv.resize(lcp);
-    }
-    if (lcp == tokens.size()) return 0;
-    std::vector<llama_token> rest(tokens.begin() + (long) lcp, tokens.end());
-    const int rc = eval_tokens(s, rest, (int) lcp, logits_last);
-    if (rc != 0) {
-        llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1);
-        return rc;
-    }
-    s->kv.insert(s->kv.end(), rest.begin(), rest.end());
-    return 0;
-}
-
 // Длина начала строки, не обрывающего многобайтный символ UTF-8 (для показа текста по ходу генерации).
 size_t utf8_complete(const std::string &t) {
     size_t n = t.size();
@@ -174,7 +217,7 @@ size_t utf8_complete(const std::string &t) {
     int back = 0;
     while (i > 0 && back < 4) {
         const unsigned char c = (unsigned char) t[i - 1];
-        if ((c & 0xC0) != 0x80) { // начало символа
+        if ((c & 0xC0) != 0x80) {
             const int need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
             return (back + 1 >= need) ? n : i - 1;
         }
@@ -182,6 +225,60 @@ size_t utf8_complete(const std::string &t) {
         ++back;
     }
     return n;
+}
+
+llama_context *make_context(llama_model *model, Llm *s, int n_ctx, int n_batch, int threads, int threads_batch) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = (uint32_t) n_ctx;
+    cp.n_batch = (uint32_t) n_batch;
+    cp.n_ubatch = (uint32_t) n_batch;
+    cp.n_seq_max = 1;
+    cp.n_threads = threads;
+    cp.n_threads_batch = threads_batch;
+    cp.no_perf = true;
+    cp.abort_callback = abort_cb;
+    cp.abort_callback_data = s;
+    // KV-кэш в q8_0 (вдвое меньше памяти при длинном разговоре); квантованному V нужен flash attention.
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
+    llama_context *ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        LOGW("q8_0 KV + flash attention refused, falling back to f16");
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cp.type_k = GGML_TYPE_F16;
+        cp.type_v = GGML_TYPE_F16;
+        ctx = llama_init_from_model(model, cp);
+    }
+    return ctx;
+}
+
+// Системная часть в KV одной из моделей: из памяти, из файла или посчитать (с переиспользованием начала).
+// Возвращает 0 — посчитана, 1 — из файла, 2 — уже была, <0 — ошибка (-10 — прервано).
+int prime(Side &side, const std::vector<llama_token> &tokens, const std::string &cache) {
+    llama_memory_t mem = llama_get_memory(side.ctx);
+    if (side.kv.size() >= tokens.size() && std::equal(tokens.begin(), tokens.end(), side.kv.begin())) return 2;
+    if (!cache.empty()) {
+        FILE *f = std::fopen(cache.c_str(), "rb");
+        if (f) {
+            std::fclose(f);
+            llama_memory_clear(mem, true);
+            side.kv.clear();
+            std::vector<llama_token> saved(tokens.size() + 16);
+            size_t n_saved = 0;
+            size_t rd = llama_state_seq_load_file(side.ctx, cache.c_str(), 0, saved.data(), saved.size(), &n_saved);
+            if (rd > 0 && n_saved == tokens.size() && std::equal(tokens.begin(), tokens.end(), saved.begin())) {
+                side.kv = tokens;
+                return 1;
+            }
+            llama_memory_clear(mem, true);
+            std::remove(cache.c_str());
+        }
+    }
+    const int rc = ensure(side, tokens, false);
+    if (rc != 0) return rc == 2 ? -10 : -4;
+    if (!cache.empty()) llama_state_seq_save_file(side.ctx, cache.c_str(), 0, tokens.data(), tokens.size());
+    return 0;
 }
 
 } // namespace
@@ -207,56 +304,73 @@ Java_com_foton_llama_LlamaNative_nativeLoad(JNIEnv *env, jclass, jstring jpath, 
     }
 
     auto *s = new Llm();
-    s->model = model;
+    s->t.model = model;
     s->vocab = llama_model_get_vocab(model);
-    s->n_batch = nBatch > 0 ? nBatch : 512;
-
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = (uint32_t) (nCtx > 0 ? nCtx : 4096);
-    cp.n_batch = (uint32_t) s->n_batch;
-    cp.n_ubatch = (uint32_t) s->n_batch;
-    cp.n_seq_max = 1;
-    cp.n_threads = nThreads > 0 ? nThreads : 4;
-    cp.n_threads_batch = nThreadsBatch > 0 ? nThreadsBatch : 8;
-    // KV-кэш в q8_0 (вдвое меньше памяти при длинном разговоре); квантованному V нужен flash attention.
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cp.type_k = GGML_TYPE_Q8_0;
-    cp.type_v = GGML_TYPE_Q8_0;
-    cp.no_perf = true;
-    cp.abort_callback = abort_cb;
-    cp.abort_callback_data = s;
-    s->ctx = llama_init_from_model(model, cp);
-    if (!s->ctx) {
-        LOGW("q8_0 KV + flash attention refused, falling back to f16");
-        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        cp.type_k = GGML_TYPE_F16;
-        cp.type_v = GGML_TYPE_F16;
-        s->ctx = llama_init_from_model(model, cp);
-    }
-    if (!s->ctx) {
+    s->n_vocab = llama_vocab_n_tokens(s->vocab);
+    s->t.n_batch = nBatch > 0 ? nBatch : 512;
+    s->t.ctx = make_context(model, s, nCtx > 0 ? nCtx : 8192, s->t.n_batch, nThreads > 0 ? nThreads : 4,
+                            nThreadsBatch > 0 ? nThreadsBatch : 8);
+    if (!s->t.ctx) {
         LOGW("failed to create context");
         llama_model_free(model);
         delete s;
         return 0;
     }
-    s->batch = llama_batch_ext_init(s->ctx);
-    llama_sampler_chain_params sp = llama_sampler_chain_default_params();
-    sp.no_perf = true;
-    s->smpl = llama_sampler_chain_init(sp);
-    llama_sampler_chain_add(s->smpl, llama_sampler_init_greedy());
-
+    s->t.batch = llama_batch_ext_init(s->t.ctx);
     LOGI("model loaded in %.0f ms, n_ctx=%d, threads=%d/%d", ms_since(t0), nCtx, nThreads, nThreadsBatch);
     return reinterpret_cast<jlong>(s);
+}
+
+/** Модель-черновик для спекулятивного декодирования. Словарь должен совпадать с основной. */
+JNIEXPORT jboolean JNICALL
+Java_com_foton_llama_LlamaNative_nativeLoadDraft(JNIEnv *env, jclass, jlong h, jstring jpath, jint nThreads, jint draftK) {
+    auto *s = reinterpret_cast<Llm *>(h);
+    if (!s) return JNI_FALSE;
+    s->d.free_all();
+    const std::string path = jstr(env, jpath);
+    auto t0 = Clock::now();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model *model = llama_model_load_from_file(path.c_str(), mp);
+    if (!model) return JNI_FALSE;
+    const llama_vocab *dv = llama_model_get_vocab(model);
+    // Проверка совместимости словарей: тип, размер и одинаковая разбивка служебной строки.
+    const std::string probe = "<|im_start|>user\nПривет, how are you? 123<|im_end|>\n<tool_call>{\"name\"}</tool_call>";
+    const bool same = llama_vocab_type(dv) == llama_vocab_type(s->vocab) &&
+                      std::abs(llama_vocab_n_tokens(dv) - s->n_vocab) <= 128 &&
+                      tokenize(dv, probe, false) == tokenize(s->vocab, probe, false);
+    if (!same) {
+        LOGW("draft vocab differs from target, speculative decoding off");
+        llama_model_free(model);
+        return JNI_FALSE;
+    }
+    s->d.model = model;
+    s->d.n_batch = 512;
+    s->d.ctx = make_context(model, s, (int) llama_n_ctx(s->t.ctx), 512, nThreads > 0 ? nThreads : llama_n_threads(s->t.ctx),
+                            llama_n_threads_batch(s->t.ctx));
+    if (!s->d.ctx) {
+        llama_model_free(model);
+        s->d.model = nullptr;
+        return JNI_FALSE;
+    }
+    s->d.batch = llama_batch_ext_init(s->d.ctx);
+    s->draft_k = std::clamp((int) draftK, 1, 12);
+    LOGI("draft loaded in %.0f ms, k=%d", ms_since(t0), s->draft_k);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_foton_llama_LlamaNative_nativeFreeDraft(JNIEnv *, jclass, jlong h) {
+    auto *s = reinterpret_cast<Llm *>(h);
+    if (s) s->d.free_all();
 }
 
 JNIEXPORT void JNICALL
 Java_com_foton_llama_LlamaNative_nativeFree(JNIEnv *, jclass, jlong h) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return;
-    if (s->smpl) llama_sampler_free(s->smpl);
-    if (s->batch) llama_batch_ext_free(s->batch);
-    if (s->ctx) llama_free(s->ctx);
-    if (s->model) llama_model_free(s->model);
+    s->d.free_all();
+    s->t.free_all();
     delete s;
 }
 
@@ -274,9 +388,9 @@ Java_com_foton_llama_LlamaNative_nativeTokenCount(JNIEnv *env, jclass, jlong h, 
 }
 
 /**
- * Кладёт системный промпт в KV-кэш (позиции с 0). Сначала пробует файл cachePath
- * (сохранённое состояние того же промпта), иначе считает и сохраняет.
- * @return 0 — посчитан, 1 — загружен из файла, 2 — уже был в памяти, <0 — ошибка.
+ * Кладёт системную часть в KV-кэш (позиции с 0) основной модели и черновика. Сначала пробует файл
+ * cachePath (сохранённое состояние того же текста), иначе считает (переиспользуя общее начало) и сохраняет.
+ * @return 0 — посчитана, 1 — загружена из файла, 2 — уже была в памяти, <0 — ошибка.
  */
 JNIEXPORT jint JNICALL
 Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, jstring jtext, jstring jcache) {
@@ -288,45 +402,18 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
     const std::string cache = jstr(env, jcache);
     std::vector<llama_token> tokens = tokenize(s->vocab, text, true);
     if (tokens.empty()) return -2;
-    if ((int) tokens.size() + 512 > (int) llama_n_ctx(s->ctx)) return -3;
+    if ((int) tokens.size() + 512 > (int) llama_n_ctx(s->t.ctx)) return -3;
 
-    llama_memory_t mem = llama_get_memory(s->ctx);
-    int source = 0;
-    const bool in_memory = s->kv.size() >= tokens.size() && std::equal(tokens.begin(), tokens.end(), s->kv.begin());
-    if (in_memory) {
-        source = 2;
-    } else {
-        bool loaded = false;
-        if (!cache.empty()) {
-            FILE *f = std::fopen(cache.c_str(), "rb");
-            if (f) {
-                std::fclose(f);
-                llama_memory_clear(mem, true);
-                s->kv.clear();
-                std::vector<llama_token> saved(tokens.size() + 16);
-                size_t n_saved = 0;
-                size_t rd = llama_state_seq_load_file(s->ctx, cache.c_str(), 0, saved.data(), saved.size(), &n_saved);
-                if (rd > 0 && n_saved == tokens.size() && std::equal(tokens.begin(), tokens.end(), saved.begin())) {
-                    loaded = true;
-                    s->kv = tokens;
-                } else {
-                    llama_memory_clear(mem, true);
-                    std::remove(cache.c_str());
-                }
-            }
-        }
-        if (loaded) {
-            source = 1;
-        } else {
-            // Общее начало (например, системная часть без правил) переиспользуется.
-            int rc = ensure(s, tokens, false);
-            if (rc != 0) {
-                LOGW("prefix eval failed: %d", rc);
-                return rc == 2 ? -10 : -4;
-            }
-            if (!cache.empty()) {
-                llama_state_seq_save_file(s->ctx, cache.c_str(), 0, tokens.data(), tokens.size());
-            }
+    const int source = prime(s->t, tokens, cache);
+    if (source < 0) {
+        LOGW("prefix failed: %d", source);
+        return source;
+    }
+    if (s->d.ok()) {
+        const int ds = prime(s->d, tokens, cache.empty() ? cache : cache + ".draft");
+        if (ds < 0) {
+            LOGW("draft prefix failed: %d", ds);
+            if (ds == -10) return -10;
         }
     }
     s->prefix = tokens;
@@ -338,8 +425,10 @@ Java_com_foton_llama_LlamaNative_nativeSetPrefix(JNIEnv *env, jclass, jlong h, j
 }
 
 /**
- * Генерация после системного промпта: suffix (ход пользователя + начало ответа) → ответ модели.
- * Остановка: конец хода (EOG), maxTokens, одна из стоп-строк, abort.
+ * Генерация: prefix + suffix → ответ. Общее начало с прошлым запросом не пересчитывается.
+ * С черновиком: он предлагает до draft_k токенов, основная модель проверяет их одним проходом;
+ * принимаются только совпавшие с её собственным выбором, поэтому текст тот же, что без черновика.
+ * Остановка: конец хода (EOG), maxTokens, стоп-строка, abort. listener.onText(String) — текст по ходу.
  */
 JNIEXPORT jstring JNICALL
 Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, jstring jsuffix, jint maxTokens,
@@ -350,6 +439,7 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
     Stats &st = s->stats;
     st.prompt_tokens = st.gen_tokens = 0;
     st.prompt_ms = st.gen_ms = 0;
+    st.drafted = st.accepted = 0;
 
     std::vector<std::string> stops;
     if (jstops) {
@@ -372,43 +462,37 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
     std::vector<llama_token> tokens = s->prefix;
     const std::vector<llama_token> tail = tokenize(s->vocab, from_jstring_utf8(env, jsuffix), false);
     tokens.insert(tokens.end(), tail.begin(), tail.end());
-    const int n_ctx = (int) llama_n_ctx(s->ctx);
-    if ((int) tokens.size() + 8 >= n_ctx) {
+    const int n_ctx = (int) llama_n_ctx(s->t.ctx);
+    if ((int) tokens.size() + 16 >= n_ctx) {
         LOGW("prompt too long: %zu", tokens.size());
         return nullptr;
     }
-    const size_t before = s->kv.size();
     size_t reuse = 0;
-    while (reuse < before && reuse < tokens.size() && s->kv[reuse] == tokens[reuse]) ++reuse;
-    int rc = ensure(s, tokens, true);
-    st.prompt_tokens = (int) (tokens.size() - std::min(reuse, tokens.size() - 1));
-    st.prompt_ms = ms_since(t0);
-    if (rc != 0) {
-        LOGW("prompt eval failed: %d", rc);
+    while (reuse < s->t.kv.size() && reuse < tokens.size() && s->t.kv[reuse] == tokens[reuse]) ++reuse;
+    if (ensure(s->t, tokens, true) != 0) {
+        LOGW("prompt eval failed");
         return nullptr;
     }
+    bool spec = s->d.ok();
+    if (spec && ensure(s->d, tokens, false) != 0) spec = false;
+    st.prompt_tokens = (int) (tokens.size() - std::min(reuse, tokens.size() - 1));
+    st.prompt_ms = ms_since(t0);
 
-    llama_sampler_reset(s->smpl);
     std::string out;
     size_t sent = 0;
-    int pos = (int) tokens.size();
-    const int limit = std::min((int) maxTokens, n_ctx - pos - 1);
-    auto t1 = Clock::now();
-    for (int i = 0; i < limit; ++i) {
-        if (s->abort.load()) break;
-        const llama_token t = llama_sampler_sample(s->smpl, s->ctx, -1);
-        if (llama_vocab_is_eog(s->vocab, t)) break;
+    bool done = false;
+    const int limit = std::min((int) maxTokens, n_ctx - (int) tokens.size() - s->draft_k - 2);
+
+    // Добавить токен к ответу; false — пора остановиться (конец хода, стоп-строка, лимит).
+    auto emit = [&](llama_token t) -> bool {
+        if (llama_vocab_is_eog(s->vocab, t)) return false;
         out += piece(s->vocab, t);
         st.gen_tokens++;
         size_t cut = 0;
         if (ends_with_any(out, stops, cut)) {
             out.resize(cut);
-            break;
+            return false;
         }
-        std::vector<llama_token> one{t};
-        if (eval_tokens(s, one, pos, true) != 0) break;
-        s->kv.push_back(t);
-        pos++;
         if (onText) {
             const size_t n = utf8_complete(out);
             if (n > sent) {
@@ -422,6 +506,82 @@ Java_com_foton_llama_LlamaNative_nativeGenerate(JNIEnv *env, jclass, jlong h, js
                 }
             }
         }
+        return st.gen_tokens < limit;
+    };
+
+    auto t1 = Clock::now();
+    int k_cur = s->draft_k; // длина черновика подстраивается под то, как часто он угадывает
+    llama_token next = argmax(s->t.ctx, -1, s->n_vocab);
+    // Обычный шаг без черновика: next в KV, следующий токен — по логитам.
+    auto plain = [&](size_t p) -> bool {
+        std::vector<llama_token> one{next};
+        if (eval_tokens(s->t, one, (int) p, Logits::LAST) != 0) return false;
+        s->t.kv.push_back(next);
+        next = argmax(s->t.ctx, -1, s->n_vocab);
+        return true;
+    };
+    while (!done && next >= 0) {
+        if (s->abort.load()) break;
+        if (!emit(next)) break;
+        const size_t p = s->t.kv.size(); // позиция next
+
+        if (!spec || limit - st.gen_tokens < 2) {
+            if (!plain(p)) break;
+            continue;
+        }
+
+        // 1. Черновик догоняет основную модель и предлагает до k токенов.
+        std::vector<llama_token> seq = s->t.kv;
+        seq.push_back(next);
+        std::vector<llama_token> draft;
+        if (ensure(s->d, seq, true) == 0) {
+            const int k = std::min(k_cur, limit - st.gen_tokens);
+            for (int j = 0; j < k; ++j) {
+                const llama_token dj = argmax(s->d.ctx, -1, s->n_vocab);
+                if (dj < 0) break;
+                draft.push_back(dj);
+                if (llama_vocab_is_eog(s->vocab, dj) || j == k - 1) break;
+                std::vector<llama_token> one{dj};
+                if (eval_tokens(s->d, one, (int) s->d.kv.size(), Logits::LAST) != 0) break;
+                s->d.kv.push_back(dj);
+            }
+        } else {
+            spec = false;
+        }
+        if (draft.empty()) {
+            if (!plain(p)) break;
+            continue;
+        }
+        st.drafted += (int) draft.size();
+
+        // 2. Основная модель проверяет [next, d1..dm] одним проходом.
+        std::vector<llama_token> verify{next};
+        verify.insert(verify.end(), draft.begin(), draft.end());
+        if (eval_tokens(s->t, verify, (int) p, Logits::ALL) != 0) break;
+        s->t.kv.insert(s->t.kv.end(), verify.begin(), verify.end());
+
+        size_t a = 0;
+        llama_token correction = -1;
+        for (size_t i = 0; i <= draft.size(); ++i) {
+            const llama_token ti = argmax(s->t.ctx, (int32_t) i, s->n_vocab);
+            if (i < draft.size() && ti == draft[i]) {
+                ++a;
+                continue;
+            }
+            correction = ti;
+            break;
+        }
+        st.accepted += (int) a;
+        if (a == draft.size()) k_cur = std::min(k_cur + 1, 10);
+        else if (a == 0) k_cur = std::max(k_cur - 1, 2);
+        // Черновик почти не угадывает — дальше без него (иначе было бы медленнее).
+        if (st.drafted >= 24 && st.accepted * 4 < st.drafted) spec = false;
+        // 3. Отбросить непринятые черновые токены из KV основной модели.
+        truncate(s->t, p + 1 + a);
+        for (size_t i = 0; i < a && !done; ++i) {
+            if (s->abort.load() || !emit(draft[i])) done = true;
+        }
+        next = correction;
     }
     st.gen_ms = ms_since(t1);
     return to_jstring(env, out);
@@ -432,12 +592,13 @@ Java_com_foton_llama_LlamaNative_nativeStats(JNIEnv *env, jclass, jlong h) {
     auto *s = reinterpret_cast<Llm *>(h);
     if (!s) return nullptr;
     const Stats &st = s->stats;
-    char buf[320];
+    char buf[400];
     std::snprintf(buf, sizeof(buf),
                   "{\"promptTokens\":%d,\"promptMs\":%.1f,\"genTokens\":%d,\"genMs\":%.1f,"
-                  "\"prefixTokens\":%d,\"prefixSource\":%d,\"prefixMs\":%.1f}",
+                  "\"prefixTokens\":%d,\"prefixSource\":%d,\"prefixMs\":%.1f,\"drafted\":%d,\"accepted\":%d,\"draft\":%s}",
                   st.prompt_tokens, st.prompt_ms, st.gen_tokens, st.gen_ms,
-                  st.prefix_tokens, st.prefix_source, st.prefix_ms);
+                  st.prefix_tokens, st.prefix_source, st.prefix_ms, st.drafted, st.accepted,
+                  s->d.ok() ? "true" : "false");
     return to_jstring(env, buf);
 }
 

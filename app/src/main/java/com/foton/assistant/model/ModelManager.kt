@@ -4,6 +4,7 @@ import android.app.DownloadManager
 import android.content.Context
 import android.net.Uri
 import android.os.StatFs
+import com.foton.assistant.core.DraftModelChoice
 import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.ModelChoice
 import com.foton.assistant.core.ModelKind
@@ -71,7 +72,7 @@ class ModelManager(private val context: Context) {
             return
         }
         val req = DownloadManager.Request(Uri.parse(choice.url))
-            .setTitle("Фотон: языковая модель")
+            .setTitle(if (kind == ModelKind.DRAFT) "Фотон: ускоритель" else "Фотон: языковая модель")
             .setDescription(choice.title)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setAllowedOverMetered(true)
@@ -132,6 +133,7 @@ class ModelManager(private val context: Context) {
             val choice: ModelChoice? = choiceName?.let { n ->
                 when (kind) {
                     ModelKind.LLM -> runCatching { LlmModelChoice.valueOf(n) }.getOrNull()
+                    ModelKind.DRAFT -> runCatching { DraftModelChoice.valueOf(n) }.getOrNull()
                 }
             }
             while (isActive) {

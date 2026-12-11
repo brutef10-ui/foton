@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.foton.assistant.FotonApp
+import com.foton.assistant.core.DraftModelChoice
 import com.foton.assistant.core.Hotkey
 import com.foton.assistant.core.LlmModelChoice
 import com.foton.assistant.core.OverlayCorner
@@ -172,8 +173,29 @@ fun SettingsScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                     valueRange = 2f..8f,
                     steps = 5,
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Ускоритель")
+                        Text(
+                            if (app.models.isReady(DraftModelChoice.QWEN3_06B)) "Модель-черновик скачана. Ответы те же, быстрее."
+                            else "Нужна модель-черновик: Мастер настройки → шаг 5.",
+                            style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+                        )
+                    }
+                    Switch(checked = s.speculative, onCheckedChange = { v -> update { it.copy(speculative = v) } })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Размышлять над задачами")
+                        Text(
+                            "Математика, логика, код, анализ: сначала рассуждает (до ~1000 токенов), потом отвечает. Точнее, но дольше.",
+                            style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+                        )
+                    }
+                    Switch(checked = s.thinkTasks, onCheckedChange = { v -> update { it.copy(thinkTasks = v) } })
+                }
                 Text(
-                    "Подбирай по скорости в ленте (ток/с). Смена модели или потоков применяется при следующем включении.",
+                    "Подбирай по скорости в ленте (ток/с). Смена модели, ускорителя или потоков применяется при следующем включении.",
                     style = MaterialTheme.typography.bodySmall, color = FotonMuted,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

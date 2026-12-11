@@ -17,8 +17,10 @@ enum class OverlayCorner(val title: String) {
 
 /** Вид модели: где лежит и как проверить, что файл — та самая модель. */
 enum class ModelKind(val magic: ByteArray) {
-    /** GGUF llama.cpp. */
+    /** GGUF llama.cpp: основная модель. */
     LLM(byteArrayOf(0x47, 0x47, 0x55, 0x46)),
+    /** GGUF: маленькая модель-черновик для ускорения. */
+    DRAFT(byteArrayOf(0x47, 0x47, 0x55, 0x46)),
 }
 
 interface ModelChoice {
@@ -48,6 +50,19 @@ enum class LlmModelChoice(
     override val kind: ModelKind get() = ModelKind.LLM
 }
 
+/** Ускоритель: маленькая модель той же семьи предлагает слова, основная их проверяет — ответ тот же. */
+enum class DraftModelChoice(
+    override val title: String,
+    override val fileName: String,
+    override val approxBytes: Long,
+) : ModelChoice {
+    QWEN3_06B("Qwen3 0.6B, Q8_0 (≈0,64 ГБ) — ускоритель для Qwen3", "Qwen3-0.6B-Q8_0.gguf", 639_446_688L),
+    ;
+
+    override val url: String get() = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/$fileName"
+    override val kind: ModelKind get() = ModelKind.DRAFT
+}
+
 data class FotonSettings(
     val hotkey: List<Int> = Hotkey.DEFAULT,
     val autoSleepMinutes: Int = 0,
@@ -65,6 +80,10 @@ data class FotonSettings(
     val permissions: Map<PermissionCategory, PermissionLevel> = emptyMap(),
     /** Выписывать факты о пользователе из разговора, когда Фотон засыпает. */
     val autoMemory: Boolean = true,
+    /** Ускорять ответы моделью-черновиком (если скачана). */
+    val speculative: Boolean = true,
+    /** Размышлять перед ответом на задачи (математика, логика, код). */
+    val thinkTasks: Boolean = true,
     val setupDone: Boolean = false,
 ) {
     fun permission(c: PermissionCategory): PermissionLevel = permissions[c] ?: c.default
@@ -119,6 +138,8 @@ class Settings(context: Context) {
             rules = prefs.getString("rules", d.rules) ?: "",
             permissions = PermissionCodec.decode(prefs.getString("permissions", null)),
             autoMemory = prefs.getBoolean("autoMemory", d.autoMemory),
+            speculative = prefs.getBoolean("speculative", d.speculative),
+            thinkTasks = prefs.getBoolean("thinkTasks", d.thinkTasks),
             setupDone = prefs.getBoolean("setupDone", d.setupDone),
         )
     }
@@ -137,6 +158,8 @@ class Settings(context: Context) {
             .putString("rules", s.rules)
             .putString("permissions", PermissionCodec.encode(s.permissions))
             .putBoolean("autoMemory", s.autoMemory)
+            .putBoolean("speculative", s.speculative)
+            .putBoolean("thinkTasks", s.thinkTasks)
             .putBoolean("setupDone", s.setupDone)
             .apply()
     }

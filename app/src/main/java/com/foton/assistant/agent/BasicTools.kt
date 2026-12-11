@@ -156,3 +156,52 @@ class RememberTool(private val add: (String, Fact.Source) -> Boolean) : Tool {
         return ToolResult(true, if (added) "Запомнил: $fact" else "Это я уже знаю")
     }
 }
+
+/** Найти сведения в интернете и вернуть их модели, чтобы она ответила по ним (а не выдумывала). */
+class WebLookupTool(private val web: com.foton.assistant.net.WebLookup) : Tool {
+    override val name = "web_lookup"
+    override val category = PermissionCategory.INTERNET
+    override val description = "Найти в интернете сведения для ответа: кто это (певец, блогер, актёр), что за песня, фильм, игра, событие, свежие новости, цены, даты, факты, в которых ты не уверен. Результат вернётся тебе — ответь по нему."
+    override val params = listOf(ToolParam("query", "Короткий поисковый запрос, например «Шаман певец биография»"))
+
+    override fun describe(call: ToolCall): String = "ищу в интернете «${call.str("query")}»"
+
+    override suspend fun execute(call: ToolCall): ToolResult {
+        val q = call.str("query")
+        if (q.isEmpty()) return ToolResult(false, "Не понял, что искать", needsFollowUp = true, forModel = "Пустой запрос.")
+        val found = web.lookup(q)
+        if (found.isEmpty) {
+            val why = if (found.errors.isNotEmpty()) "Поиск не удался (${found.errors.joinToString("; ")})." else "Ничего не найдено."
+            return ToolResult(
+                false, why, needsFollowUp = true,
+                forModel = "$why Если точно не знаешь ответа — так и скажи, не выдумывай.",
+            )
+        }
+        val sources = (found.articles.map { "Википедия" } + found.hits.map { it.domain }).filter { it.isNotEmpty() }.distinct().take(3)
+        return ToolResult(
+            true, "Нашёл в интернете", needsFollowUp = true,
+            forModel = com.foton.assistant.net.WebLookup.compose(found) +
+                "\n\nОтветь по этим данным коротко, своими словами. Чего в них нет — не придумывай.",
+            sources = sources,
+        )
+    }
+}
+
+/** Прочитать текст открытого приложения: чтобы ответить про то, что на экране. */
+class ReadScreenTool(private val read: suspend () -> String?) : Tool {
+    override val name = "read_screen"
+    override val category = PermissionCategory.SCREEN
+    override val description = "Прочитать, что сейчас на экране планшета (текст открытого приложения: статья, переписка, видео, ошибка, форма). Вызывай, когда пользователь говорит «это», «тут», «на экране», просит перевести, пересказать, объяснить или ответить на то, что видит."
+    override val params = emptyList<ToolParam>()
+
+    override fun describe(call: ToolCall): String = "смотрю на экран"
+
+    override suspend fun execute(call: ToolCall): ToolResult {
+        val text = read()
+            ?: return ToolResult(
+                false, "Не вижу экран: включи службу Фотона", needsFollowUp = true,
+                forModel = "Экран прочитать не удалось. Скажи об этом пользователю.",
+            )
+        return ToolResult(true, "Смотрю на экран", needsFollowUp = true, forModel = "Сейчас на экране:\n$text")
+    }
+}

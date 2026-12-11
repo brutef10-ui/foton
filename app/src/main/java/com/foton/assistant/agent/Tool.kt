@@ -17,7 +17,9 @@ enum class PermissionLevel(val title: String) {
 enum class PermissionCategory(val title: String, val hint: String, val default: PermissionLevel, val available: Boolean) {
     OPEN_APPS("Открывать приложения", "«открой ютуб», «запусти камеру»", PermissionLevel.ALLOW, true),
     OPEN_SETTINGS("Открывать экраны настроек", "только открыть экран, без изменений", PermissionLevel.ALLOW, true),
-    SEARCH("Поиск", "YouTube, интернет, Play Маркет, карты", PermissionLevel.ALLOW, true),
+    SEARCH("Открывать поиск", "YouTube, браузер, Play Маркет, карты", PermissionLevel.ALLOW, true),
+    INTERNET("Искать информацию в интернете", "в сеть уходит только поисковый запрос (Википедия, DuckDuckGo)", PermissionLevel.ALLOW, true),
+    SCREEN("Читать экран", "текст открытого приложения; остаётся на планшете", PermissionLevel.ALLOW, true),
     MEMORY("Запоминать факты обо мне", "интересы, стиль общения, просьбы «запомни»", PermissionLevel.ALLOW, true),
     SYSTEM_SETTINGS("Менять системные настройки", "Wi‑Fi, яркость, звук и т. п.", PermissionLevel.ASK, false),
     MESSAGES("Сообщения, письма, звонки", "отправка от твоего имени", PermissionLevel.ASK, false),
@@ -44,6 +46,10 @@ data class ToolResult(
     val message: String,
     /** Нужно ли вернуть результат модели для следующего шага (поиск, чтение экрана). */
     val needsFollowUp: Boolean = false,
+    /** Что передать модели вместо [message] (найденный текст, содержимое экрана). */
+    val forModel: String? = null,
+    /** Откуда взяты сведения (домены) — показываются под ответом. */
+    val sources: List<String> = emptyList(),
 )
 
 data class ToolCall(val name: String, val arguments: JSONObject) {

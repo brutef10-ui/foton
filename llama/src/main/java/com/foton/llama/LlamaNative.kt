@@ -11,6 +11,8 @@ internal object LlamaNative {
     }
 
     @JvmStatic external fun nativeLoad(path: String, nCtx: Int, nThreads: Int, nThreadsBatch: Int, nBatch: Int): Long
+    @JvmStatic external fun nativeLoadDraft(handle: Long, path: String, nThreads: Int, draftK: Int): Boolean
+    @JvmStatic external fun nativeFreeDraft(handle: Long)
     @JvmStatic external fun nativeFree(handle: Long)
     @JvmStatic external fun nativeAbort(handle: Long)
     @JvmStatic external fun nativeTokenCount(handle: Long, text: String): Int

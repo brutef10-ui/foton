@@ -15,7 +15,11 @@ import com.foton.assistant.agent.PermissionLevel
 import com.foton.assistant.agent.RememberTool
 import com.foton.assistant.agent.SearchFallback
 import com.foton.assistant.agent.SearchTool
+import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.Tool
+import com.foton.assistant.agent.WebLookupTool
+import com.foton.assistant.net.WebLookup
 import com.foton.assistant.agent.ToolCallParser
 import com.foton.assistant.core.FotonSettings
 import com.foton.assistant.core.PermissionCodec
@@ -106,7 +110,10 @@ class AgentParsingTest {
         val ctx = ContextWrapper(null)
         val launcher = Launcher(ctx)
         val index = AppIndex(ctx)
-        return listOf(OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher), SearchTool(launcher), RememberTool { _, _ -> true })
+        return listOf(
+            OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher), SearchTool(launcher),
+            WebLookupTool(WebLookup()), ReadScreenTool { null }, RememberTool { _, _ -> true },
+        )
     }
 
     @Test
@@ -125,7 +132,9 @@ class AgentParsingTest {
 
         File("build").mkdirs()
         File("build/system-prompt.txt").writeText(prefix)
-        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 12000)
+        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 14000)
+        val thinking = QwenPrompt.suffixThinking(listOf(QwenPrompt.Turn.User("реши 2+2")))
+        assertTrue(thinking.endsWith("<|im_start|>assistant\n<think>\n"))
     }
 
     @Test
@@ -188,5 +197,47 @@ class AgentParsingTest {
     fun settingsKeysAreUnique() {
         assertEquals(SettingsScreen.entries.size, SettingsScreen.entries.map { it.key }.toSet().size)
         assertEquals(SettingsScreen.BLUETOOTH, SettingsScreen.byKey(" Bluetooth "))
+    }
+
+    @Test
+    fun honestyThinkingAndWebParsing() {
+        assertTrue(Fallbacks.isTask("реши уравнение x^2 - 4 = 0"))
+        assertTrue(Fallbacks.isTask("сколько будет 17*23"))
+        assertTrue(!Fallbacks.isTask("открой ютуб"))
+        assertTrue(Fallbacks.isQuestion("кто такой Шаман"))
+        assertTrue(Fallbacks.isQuestion("Фотон, а сколько лет Земле"))
+        assertTrue(Fallbacks.isQuestion("это какой-то певец?"))
+        assertTrue(!Fallbacks.isQuestion("открой настройки блютуза"))
+        assertEquals("кто такой Шаман", Fallbacks.queryOf("Фотон, кто такой Шаман?"))
+        assertTrue(Fallbacks.looksUnsure("Я не знаю, кто это."))
+        assertTrue(!Fallbacks.looksUnsure("Шаман — российский певец Ярослав Дронов."))
+
+        val html = """
+            <div class="result results_links"><h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fru.wikipedia.org%2Fwiki%2FShaman&amp;rut=abc">Шаман (певец) — <b>Википедия</b></a></h2>
+            <a class="result__snippet" href="x">Ярослав Юрьевич <b>Дронов</b> &mdash; российский певец &amp; композитор.</a></div>
+            <div class="result result--ad"><a rel="nofollow" class="result__a" href="https://duckduckgo.com/y.js?ad=1">Реклама</a>
+            <a class="result__snippet" href="y">купи</a></div>
+            <div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.example.com%2Fa">Второй &#x27;результат&#x27;</a>
+            <a class="result__snippet" href="z">Текст&nbsp;сниппета</a></div>
+        """.trimIndent()
+        val hits = WebLookup.parseDuckDuckGo(html)
+        assertEquals(2, hits.size)
+        assertEquals("Шаман (певец) — Википедия", hits[0].title)
+        assertEquals("ru.wikipedia.org", hits[0].domain)
+        assertTrue(hits[0].snippet.startsWith("Ярослав Юрьевич Дронов"))
+        assertEquals("Второй 'результат'", hits[1].title)
+        assertEquals("example.com", hits[1].domain)
+
+        val lite = "<a rel=\"nofollow\" href=\"https://site.ru/x\" class='result-link'>Заголовок</a><td class='result-snippet'>Сниппет</td>"
+        assertEquals("site.ru", WebLookup.parseDuckDuckGoLite(lite).single().domain)
+
+        val json = "{\"query\":{\"pages\":{\"2\":{\"title\":\"Б\",\"index\":2,\"extract\":\"второй\"},\"1\":{\"title\":\"Шаман (певец)\",\"index\":1,\"extract\":\"Ярослав Дронов — певец.\"}}}}"
+        val arts = WebLookup.parseWikipedia(json)
+        assertEquals("Шаман (певец)", arts[0].title)
+        val text = WebLookup.compose(WebLookup.Found(arts, hits, emptyList()))
+        assertTrue(text.startsWith("Википедия — Шаман (певец): Ярослав Дронов"))
+        assertTrue(text.contains("1. Шаман (певец) — Википедия (ru.wikipedia.org)"))
+        assertTrue(text.length <= 1800)
     }
 }

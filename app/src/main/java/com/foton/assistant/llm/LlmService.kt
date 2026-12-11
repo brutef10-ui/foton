@@ -35,6 +35,11 @@ class LlmService(private val cacheDir: File) {
     @Volatile private var engine: LlamaEngine? = null
     private var loadedKey: String? = null
     private var prefixKey: String? = null
+    private var draftKey: String? = null
+
+    /** Ускоритель загружен и совместим с основной моделью. */
+    @Volatile var draftActive: Boolean = false
+        private set
 
     val isLoaded: Boolean get() = engine != null
     @Volatile var nCtx: Int = LlamaParams().nCtx
@@ -42,7 +47,13 @@ class LlmService(private val cacheDir: File) {
     @Volatile var prefixTokens: Int = 0
         private set
 
-    suspend fun ensureLoaded(modelFile: File, params: LlamaParams, staticPrefix: String, block: String): LlmLoadInfo =
+    suspend fun ensureLoaded(
+        modelFile: File,
+        params: LlamaParams,
+        staticPrefix: String,
+        block: String,
+        draftFile: File? = null,
+    ): LlmLoadInfo =
         withContext(dispatcher) {
             val key = "${modelFile.absolutePath}|${modelFile.length()}|$params"
             var e = engine
@@ -52,6 +63,8 @@ class LlmService(private val cacheDir: File) {
                 e?.close()
                 engine = null
                 prefixKey = null
+                draftKey = null
+                draftActive = false
                 require(modelFile.exists()) { "Нет файла модели ${modelFile.name}" }
                 val t0 = SystemClock.elapsedRealtime()
                 e = LlamaEngine.load(modelFile.absolutePath, params)
@@ -61,6 +74,15 @@ class LlmService(private val cacheDir: File) {
                 loadMs = SystemClock.elapsedRealtime() - t0
                 reused = false
                 Log.i(TAG, "qwen loaded in $loadMs ms; ${LlamaEngine.systemInfo()}")
+            }
+            // Черновик: подключить, сменить или убрать. После смены системная часть ляжет и в его кэш.
+            val dKey = draftFile?.let { "${it.absolutePath}|${it.length()}" }
+            if (dKey != draftKey) {
+                e.freeDraft()
+                draftActive = draftFile != null && e.loadDraft(draftFile.absolutePath, params.threads)
+                draftKey = dKey
+                prefixKey = null
+                Log.i(TAG, "draft: ${if (draftActive) "on" else "off"}")
             }
             val full = staticPrefix + block
             val staticFile = cacheFile(key, staticPrefix)
@@ -79,7 +101,10 @@ class LlmService(private val cacheDir: File) {
                 }
             }
             prefixKey = pKey
-            cacheDir.listFiles()?.filter { it.name.startsWith("prefix-") && it != staticFile && it != fullFile }?.forEach { it.delete() }
+            // Оставить только нужные файлы (у черновика — свои, с суффиксом .draft).
+            cacheDir.listFiles()
+                ?.filter { f -> f.name.startsWith("prefix-") && !f.name.startsWith(staticFile.name) && !f.name.startsWith(fullFile.name) }
+                ?.forEach { it.delete() }
             val prefixMs = SystemClock.elapsedRealtime() - t1
             prefixTokens = e.stats().prefixTokens
             Log.i(TAG, "prefix $prefixTokens tok from $source in $prefixMs ms")
@@ -105,6 +130,8 @@ class LlmService(private val cacheDir: File) {
         engine = null
         loadedKey = null
         prefixKey = null
+        draftKey = null
+        draftActive = false
     }
 
     /** Удалить сохранённые системные части (пересчитаются при следующей загрузке). */

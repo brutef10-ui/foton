@@ -21,8 +21,13 @@ data class GenStats(
     val genMs: Double,
     val prefixTokens: Int,
     val prefixMs: Double,
+    /** Спекулятивное декодирование: сколько токенов предложил черновик и сколько принято. */
+    val drafted: Int = 0,
+    val accepted: Int = 0,
+    val draftActive: Boolean = false,
 ) {
     val tokensPerSecond: Double get() = if (genMs > 0) genTokens * 1000.0 / genMs else 0.0
+    val acceptance: Double get() = if (drafted > 0) accepted.toDouble() / drafted else 0.0
 }
 
 data class Generation(val text: String, val stats: GenStats)
@@ -61,6 +66,18 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
         return Generation(text, stats())
     }
 
+    /**
+     * Модель-черновик (та же семья, маленькая): ускоряет ответ, не меняя его.
+     * @return false — не загрузилась или словарь не совпадает с основной моделью.
+     */
+    fun loadDraft(path: String, threads: Int, draftK: Int = 5): Boolean =
+        LlamaNative.nativeLoadDraft(requireHandle(), path, threads, draftK)
+
+    fun freeDraft() {
+        val h = handle
+        if (h != 0L) LlamaNative.nativeFreeDraft(h)
+    }
+
     fun tokenCount(text: String): Int = LlamaNative.nativeTokenCount(requireHandle(), text)
 
     fun stats(): GenStats {
@@ -73,6 +90,9 @@ class LlamaEngine private constructor(@Volatile private var handle: Long) : Clos
             genMs = o.optDouble("genMs", 0.0),
             prefixTokens = o.optInt("prefixTokens"),
             prefixMs = o.optDouble("prefixMs", 0.0),
+            drafted = o.optInt("drafted"),
+            accepted = o.optInt("accepted"),
+            draftActive = o.optBoolean("draft"),
         )
     }
 
