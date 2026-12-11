@@ -17,7 +17,19 @@ import com.foton.assistant.agent.OpenSettingsTool
 import com.foton.assistant.agent.PermissionCategory
 import com.foton.assistant.agent.PermissionGate
 import com.foton.assistant.agent.PermissionLevel
+import com.foton.assistant.agent.AskClaudeTool
+import com.foton.assistant.agent.DeepResearchTool
 import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.OpenChatTool
+import com.foton.assistant.agent.ReadChatTool
+import com.foton.assistant.agent.SendInChatTool
+import com.foton.assistant.agent.SendMessageTool
+import com.foton.assistant.claude.ClaudeBridge
+import com.foton.assistant.contacts.ContactsIndex
+import com.foton.assistant.research.Research
+import com.foton.assistant.research.ResearchStore
+import com.foton.assistant.research.Researcher
+import com.foton.assistant.service.ResearchService
 import com.foton.assistant.agent.PlayVideoTool
 import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.RememberTool
@@ -99,6 +111,9 @@ class AssistantController(
     private val appIndex = AppIndex(context)
     private val launcher = Launcher(context)
     private val web = WebLookup()
+    val contacts = ContactsIndex(context)
+    val claude = ClaudeBridge(context)
+    val research = ResearchStore(context)
     val agent = Agent(
         llm,
         ToolRegistry(
@@ -112,11 +127,76 @@ class AssistantController(
                 ReadScreenTool {
                     withContext(Dispatchers.Default) { FotonAccessibilityService.instance?.let { ScreenReader.read(it) } }
                 },
+                SendMessageTool(contacts, launcher),
+                OpenChatTool(contacts, launcher),
+                ReadChatTool({ memory.style.value }, memory::addStyleSamples),
+                SendInChatTool(),
+                DeepResearchTool(
+                    start = { task, useClaude -> startResearch(task, useClaude) },
+                    claude = claude,
+                    claudeLevel = { settings.current.permission(PermissionCategory.CLAUDE) },
+                    ask = { q -> if (overlay.isShowing) overlay.ask(q) else false },
+                ),
+                AskClaudeTool(claude),
                 RememberTool(memory::addFact),
             ),
         ),
         PermissionGate(settings),
     )
+
+    private val researcher = Researcher(llm, llmLock, web, claude) {
+        if (!llm.isLoaded) loadLlm(settings.current)
+    }
+    private val researchJobs = HashMap<Long, Job>()
+
+    /** Запустить исследование в фоне: прогресс — в уведомлении и в «Исследованиях», итог — уведомлением. */
+    fun startResearch(task: String, useClaude: Boolean): Long {
+        val id = System.currentTimeMillis()
+        research.upsert(Research(id, task, Research.Status.RUNNING, "начинаю", "", id))
+        ResearchService.start(context, task)
+        unloadJob?.cancel()
+        var lastNotify = 0L
+        researchJobs[id] = scope.launch {
+            val result = runCatching {
+                researcher.run(task, useClaude) { step ->
+                    research.get(id)?.let { research.upsert(it.copy(progress = step)) }
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastNotify > 1500) {
+                        lastNotify = now
+                        ResearchService.update(context, step)
+                    }
+                }
+            }
+            researchJobs.remove(id)
+            val r = research.get(id) ?: return@launch
+            result.onSuccess { out ->
+                research.upsert(
+                    r.copy(status = Research.Status.DONE, progress = "готово", report = out.report, finished = System.currentTimeMillis(),
+                        sources = out.sources, claude = out.claude),
+                )
+                ResearchService.done(context, id, "Исследование готово", "$task — ${out.sources} источников. Открой Фотон → Исследования.")
+                say("Исследование «$task» готово: Фотон → Исследования", BubbleKind.TEXT, 8000)
+                history.add(HistoryEntry(System.currentTimeMillis(), "Исследование: $task", "Готово, ${out.sources} источников" +
+                    if (out.claude.isNotEmpty()) "; Claude: ${out.claude}" else ""))
+            }.onFailure { e ->
+                val cancelled = e is kotlinx.coroutines.CancellationException
+                research.upsert(
+                    r.copy(status = if (cancelled) Research.Status.CANCELLED else Research.Status.FAILED,
+                        progress = if (cancelled) "остановлено" else (e.message ?: "ошибка"), finished = System.currentTimeMillis()),
+                )
+                if (!cancelled) ResearchService.done(context, id, "Исследование не удалось", "$task: ${e.message}")
+            }
+            if (researchJobs.isEmpty()) {
+                ResearchService.stop(context)
+                scheduleUnload()
+            }
+        }
+        return id
+    }
+
+    fun cancelResearch(id: Long) {
+        researchJobs[id]?.cancel()
+    }
 
     private var session: Job? = null
     private var commands: Channel<String>? = null
@@ -199,12 +279,12 @@ class AssistantController(
     /** Модель остаётся в памяти ещё N минут после сна: повторное включение — мгновенно. */
     private fun scheduleUnload() {
         unloadJob?.cancel()
-        if (_mode.value != Mode.SLEEP || textTestOpen) return
+        if (_mode.value != Mode.SLEEP || textTestOpen || researchJobs.isNotEmpty()) return
         val minutes = settings.current.keepModelMinutes
         if (minutes < 0) return
         unloadJob = scope.launch {
             if (minutes > 0) delay(minutes * 60_000L)
-            if (_mode.value == Mode.SLEEP && !textTestOpen) {
+            if (_mode.value == Mode.SLEEP && !textTestOpen && researchJobs.isEmpty()) {
                 withContext(NonCancellable) { llm.unload() }
                 Log.i(TAG, "model unloaded after sleep")
             }

@@ -115,6 +115,17 @@ fun MemoryScreen(app: FotonApp, onBack: () -> Unit) {
                 if (facts.isNotEmpty()) OutlinedButton(onClick = { app.memory.clearFacts() }) { Text("Забыть всё") }
             }
 
+            SectionCard("Как я пишу") {
+                val style by app.memory.style.collectAsState()
+                Text(
+                    if (style.isEmpty()) "Пока пусто. Когда Фотон читает твои переписки, он запоминает твои сообщения как образцы — и отвечает людям так же."
+                    else "Образцов твоих сообщений: ${style.size}. По ним Фотон пишет «как ты».",
+                    color = FotonMuted,
+                )
+                style.takeLast(8).forEach { Text("«$it»", style = MaterialTheme.typography.bodySmall) }
+                if (style.isNotEmpty()) OutlinedButton(onClick = { app.memory.clearStyle() }) { Text("Забыть образцы") }
+            }
+
             SectionCard("Текущий разговор") {
                 Text(
                     if (dialog.isEmpty()) "Пусто." else "Фотон помнит ${dialog.size} последних обменов. " +

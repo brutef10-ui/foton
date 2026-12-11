@@ -20,6 +20,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -27,7 +29,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import android.content.ClipData
+import android.content.ClipboardManager
 import com.foton.assistant.FotonApp
+import com.foton.assistant.claude.ClaudeBridge
 import com.foton.assistant.assistant.AssistantController
 import com.foton.assistant.core.Hotkey
 import com.foton.assistant.core.DraftModelChoice
@@ -38,11 +43,13 @@ import com.foton.assistant.ui.SectionCard
 import com.foton.assistant.ui.StatusLine
 import com.foton.assistant.ui.rememberResumeTick
 import com.foton.assistant.ui.theme.FotonMuted
+import kotlinx.coroutines.launch
 import com.foton.assistant.util.SystemAccess
 
 @Composable
 fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var bump by remember { mutableIntStateOf(0) }
     val tick = rememberResumeTick() + bump
     val settings by app.settings.state.collectAsState()
@@ -122,7 +129,51 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 )
             }
 
-            SectionCard("6. Без клавиатуры (по желанию)") {
+            SectionCard("6. Контакты (для сообщений)") {
+                val contactsOk = remember(tick) { app.controller.contacts.granted() }
+                StatusLine(contactsOk, if (contactsOk) "Доступ есть: «напиши Маше в ватсап …»" else "Нужно, чтобы писать людям из контактов", optional = true)
+                if (!contactsOk) Button(onClick = { permLauncher.launch(Manifest.permission.READ_CONTACTS) }) { Text("Разрешить") }
+            }
+
+            SectionCard("7. Claude (по желанию)") {
+                val claudeStatus = remember(tick) { app.controller.claude.status() }
+                var check by remember { mutableStateOf<String?>(null) }
+                StatusLine(
+                    claudeStatus == ClaudeBridge.Status.Ready,
+                    when (claudeStatus) {
+                        ClaudeBridge.Status.Ready -> "Termux есть, разрешение дано"
+                        ClaudeBridge.Status.NoTermux -> "Termux не установлен"
+                        ClaudeBridge.Status.NoPermission -> "Нет разрешения на запуск команд в Termux"
+                    },
+                    optional = true,
+                )
+                Text(
+                    "Фотон советуется с Claude Code в сложных задачах и исследованиях.\n" +
+                        "1. Установи Termux с F-Droid или GitHub (версия из Play Маркета устарела).\n" +
+                        "2. Скопируй команду ниже, вставь в Termux и дождись конца.\n" +
+                        "3. В Termux набери claude и войди в аккаунт.\n" +
+                        "4. Настройки → Приложения → Termux → Батарея → «Без ограничений».\n" +
+                        "5. Нажми «Разрешить» здесь, затем «Проверить».",
+                    style = MaterialTheme.typography.bodySmall, color = FotonMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("termux", TERMUX_SETUP))
+                    }) { Text("Скопировать команду") }
+                    if (claudeStatus == ClaudeBridge.Status.NoPermission) {
+                        Button(onClick = { permLauncher.launch(ClaudeBridge.PERMISSION) }) { Text("Разрешить") }
+                    }
+                    if (claudeStatus == ClaudeBridge.Status.Ready) {
+                        Button(onClick = {
+                            check = "Проверяю…"
+                            scope.launch { check = app.controller.claude.version().fold({ "Работает: $it" }, { "Не работает: ${it.message}" }) }
+                        }) { Text("Проверить") }
+                    }
+                }
+                check?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+
+            SectionCard("8. Без клавиатуры (по желанию)") {
                 Text(
                     "• Ярлык «Фотон вкл/выкл» на рабочем столе.\n" +
                         "• Боковая кнопка: Доп. функции → Боковая кнопка → Двойное нажатие → Открыть приложение → «Фотон вкл/выкл».\n" +
@@ -132,12 +183,12 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
                 OutlinedButton(onClick = { SystemAccess.openDefaultAssistant(ctx) }) { Text("Цифровой помощник") }
             }
 
-            SectionCard("7. Запасной оверлей (по желанию)") {
+            SectionCard("9. Запасной оверлей (по желанию)") {
                 StatusLine(overlayOk, if (overlayOk) "Разрешено «Поверх других приложений»" else "Нужно, только если служба спец. возможностей выключена", optional = true)
                 if (!overlayOk) OutlinedButton(onClick = { SystemAccess.openOverlaySettings(ctx) }) { Text("Разрешить") }
             }
 
-            SectionCard("8. Проверка") {
+            SectionCard("10. Проверка") {
                 val active = mode == AssistantController.Mode.ACTIVE
                 StatusLine(active, if (active) "Фотон активен. Напиши в поле у круга «открой ютуб» или «настройки блютуза» и нажми Enter." else "Нажми ${Hotkey.label(settings.hotkey)} на клавиатуре")
             }
@@ -146,3 +197,7 @@ fun SetupScreen(app: FotonApp, onDone: () -> Unit) {
         }
     }
 }
+
+private const val TERMUX_SETUP =
+    "pkg update -y && pkg install -y nodejs && npm install -g @anthropic-ai/claude-code && " +
+        "mkdir -p ~/.termux && echo \"allow-external-apps=true\" >> ~/.termux/termux.properties && termux-reload-settings"

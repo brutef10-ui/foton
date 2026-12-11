@@ -30,6 +30,7 @@ class MemoryStore(context: Context) {
     private val factsFile = File(dir, "facts.json")
     private val dialogFile = File(dir, "dialog.json")
     private val metaFile = File(dir, "meta.json")
+    private val styleFile = File(dir, "style.json")
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "foton-memory") }
 
     private val _facts = MutableStateFlow(readFacts())
@@ -37,6 +38,29 @@ class MemoryStore(context: Context) {
 
     private val _dialog = MutableStateFlow(readDialog())
     val dialog: StateFlow<List<Exchange>> = _dialog.asStateFlow()
+
+    /** Примеры сообщений пользователя из переписок — по ним Фотон пишет «как он». */
+    private val _style = MutableStateFlow(readStyle())
+    val style: StateFlow<List<String>> = _style.asStateFlow()
+
+    @Synchronized
+    fun addStyleSamples(samples: List<String>) {
+        val fresh = samples.map { it.trim() }.filter { it.length in 2..300 }.filterNot { it in _style.value }
+        if (fresh.isEmpty()) return
+        _style.value = (_style.value + fresh).takeLast(MAX_STYLE)
+        save(styleFile, JSONArray(_style.value).toString())
+    }
+
+    @Synchronized
+    fun clearStyle() {
+        _style.value = emptyList()
+        save(styleFile, "[]")
+    }
+
+    private fun readStyle(): List<String> = runCatching {
+        val arr = JSONArray(styleFile.readText())
+        (0 until arr.length()).map { arr.getString(it) }
+    }.getOrDefault(emptyList())
 
     /** Время последнего разговора, уже разобранного на факты. */
     @Volatile var extractedUntil: Long = readMeta().optLong("extractedUntil", 0L)
@@ -155,6 +179,7 @@ class MemoryStore(context: Context) {
 
     companion object {
         const val MAX_FACTS = 60
+        const val MAX_STYLE = 80
         const val MAX_EXCHANGES = 24
         /** Разговор старше 3 часов начинается заново. */
         const val DIALOG_TTL_MS = 3 * 60 * 60 * 1000L

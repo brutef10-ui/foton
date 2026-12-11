@@ -16,7 +16,18 @@ import com.foton.assistant.agent.RememberTool
 import com.foton.assistant.agent.SearchFallback
 import com.foton.assistant.agent.SearchTool
 import com.foton.assistant.agent.Fallbacks
+import com.foton.assistant.agent.AskClaudeTool
+import com.foton.assistant.agent.DeepResearchTool
+import com.foton.assistant.agent.OpenChatTool
 import com.foton.assistant.agent.PlayVideoTool
+import com.foton.assistant.agent.ReadChatTool
+import com.foton.assistant.agent.SendInChatTool
+import com.foton.assistant.agent.SendMessageTool
+import com.foton.assistant.actions.ChatReader
+import com.foton.assistant.claude.ClaudeBridge
+import com.foton.assistant.contacts.Contact
+import com.foton.assistant.contacts.ContactsIndex
+import com.foton.assistant.research.Researcher
 import com.foton.assistant.agent.ReadScreenTool
 import com.foton.assistant.agent.Tool
 import com.foton.assistant.agent.WebLookupTool
@@ -114,7 +125,11 @@ class AgentParsingTest {
         return listOf(
             OpenAppTool(index, launcher), OpenSettingsTool(launcher), OpenAppInfoTool(index, launcher),
             PlayVideoTool(launcher, WebLookup()) { true }, SearchTool(launcher),
-            WebLookupTool(WebLookup()), ReadScreenTool { null }, RememberTool { _, _ -> true },
+            WebLookupTool(WebLookup()), ReadScreenTool { null },
+            SendMessageTool(ContactsIndex(ctx), launcher), OpenChatTool(ContactsIndex(ctx), launcher),
+            ReadChatTool({ emptyList() }, {}), SendInChatTool(),
+            DeepResearchTool({ _, _ -> }, ClaudeBridge(ctx), { PermissionLevel.ASK }, { false }), AskClaudeTool(ClaudeBridge(ctx)),
+            RememberTool { _, _ -> true },
         )
     }
 
@@ -134,7 +149,7 @@ class AgentParsingTest {
 
         File("build").mkdirs()
         File("build/system-prompt.txt").writeText(prefix)
-        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 14000)
+        assertTrue("промпт слишком длинный: ${prefix.length}", prefix.length < 11000)
         val thinking = QwenPrompt.suffixThinking(listOf(QwenPrompt.Turn.User("реши 2+2")))
         assertTrue(thinking.endsWith("<|im_start|>assistant\n<think>\n"))
     }
@@ -252,5 +267,50 @@ class AgentParsingTest {
         assertTrue(text.startsWith("Википедия — Шаман (певец): Ярослав Дронов"))
         assertTrue(text.contains("1. Шаман (певец) — Википедия (ru.wikipedia.org)"))
         assertTrue(text.length <= 1800)
+    }
+
+    @Test
+    fun contactsChatAndResearchParsing() {
+        val book = listOf(
+            Contact("Мария Иванова", listOf("79990001122")), Contact("Мама", listOf("79990003344")),
+            Contact("Сергей Петров", listOf("79995556677")), Contact("Александра", listOf("79991112233")),
+        )
+        assertEquals("Мария Иванова", ContactsIndex.match("Маше", book)?.name)
+        assertEquals("Мама", ContactsIndex.match("маме", book)?.name)
+        assertEquals("Сергей Петров", ContactsIndex.match("Сереже", book)?.name)
+        assertEquals("Сергей Петров", ContactsIndex.match("Сергею", book)?.name)
+        assertEquals("Александра", ContactsIndex.match("Саше", book)?.name)
+        assertNull(ContactsIndex.match("Владимиру", book))
+        assertEquals("79161234567", ContactsIndex.normalizePhone("8 (916) 123-45-67"))
+        assertEquals("79161234567", ContactsIndex.normalizePhone("+7 916 123 45 67"))
+
+        val screen = ChatReader.Box(0, 0, 1000, 2000)
+        fun r(l: Int, t: Int, rr: Int, b: Int) = ChatReader.Box(l, t, rr, b)
+        val pieces = listOf(
+            ChatReader.Piece("Маша", r(150, 60, 400, 120)),
+            ChatReader.Piece("в сети", r(150, 120, 300, 160)),
+            ChatReader.Piece("Сегодня", r(420, 300, 580, 340)),
+            ChatReader.Piece("Привет! Ты где?", r(40, 400, 520, 460)),
+            ChatReader.Piece("12:30", r(450, 460, 520, 490)),
+            ChatReader.Piece("щас буду, пробки", r(560, 520, 980, 580)),
+            ChatReader.Piece("ок жду", r(40, 640, 300, 700)),
+            ChatReader.Piece("Сообщение", r(100, 1880, 800, 1960), editable = true),
+        )
+        val (title, msgs) = ChatReader.parse(pieces, screen)
+        assertEquals("Маша", title)
+        assertEquals(listOf(false to "Привет! Ты где?", true to "щас буду, пробки", false to "ок жду"), msgs.map { it.mine to it.text })
+        val a = listOf(ChatReader.Message(false, "1"), ChatReader.Message(true, "2"), ChatReader.Message(false, "3"))
+        val b = listOf(ChatReader.Message(true, "2"), ChatReader.Message(false, "3"), ChatReader.Message(true, "4"))
+        assertEquals(listOf("1", "2", "3", "4"), ChatReader.merge(a, b).map { it.text })
+
+        val qs = Researcher.parseQueries("1. кофейня у метро спрос\n- «кофейня конкуренты цены»\nхватит\n2) coffee shop margin")
+        assertEquals(listOf("кофейня у метро спрос", "кофейня конкуренты цены", "coffee shop margin"), qs)
+
+        val page = "<html><head><script>var x=1;</script><style>.a{}</style></head><body><nav>Меню Главная</nav>" +
+            "<p>Рынок кофеен в России в 2025 году вырос на 12%, средний чек составил 350 рублей по данным аналитиков.</p>" +
+            "<p>коротко</p><footer>Подвал сайта с длинным текстом про политику конфиденциальности и куки</footer></body></html>"
+        val text = WebLookup.extractText(page, 4000)
+        assertTrue(text.startsWith("Рынок кофеен в России"))
+        assertTrue(!text.contains("Меню") && !text.contains("var x") && !text.contains("Подвал"))
     }
 }

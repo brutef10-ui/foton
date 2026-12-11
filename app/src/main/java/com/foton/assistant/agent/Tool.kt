@@ -22,13 +22,13 @@ enum class PermissionCategory(val title: String, val hint: String, val default: 
     SCREEN("Читать экран", "текст открытого приложения; остаётся на планшете", PermissionLevel.ALLOW, true),
     MEMORY("Запоминать факты обо мне", "интересы, стиль общения, просьбы «запомни»", PermissionLevel.ALLOW, true),
     SYSTEM_SETTINGS("Менять системные настройки", "Wi‑Fi, яркость, звук и т. п.", PermissionLevel.ASK, false),
-    MESSAGES("Сообщения, письма, звонки", "отправка от твоего имени", PermissionLevel.ASK, false),
+    MESSAGES("Отправлять сообщения", "WhatsApp, Telegram, Viber, SMS — от твоего имени", PermissionLevel.ASK, true),
     PERSONAL_DATA("Личные данные", "контакты, фото, файлы", PermissionLevel.ASK, false),
     INSTALL("Установка и удаление приложений", "", PermissionLevel.ASK, false),
     DELETE("Удаление файлов и данных", "", PermissionLevel.ASK, false),
     PAYMENTS("Оплата и покупки", "", PermissionLevel.DENY, false),
     RESET("Сброс и очистка устройства", "", PermissionLevel.DENY, false),
-    CLAUDE("Задачи для Claude Code", "через Termux", PermissionLevel.ASK, false),
+    CLAUDE("Советоваться с Claude", "задача и собранные данные уходят в Claude Code (Termux)", PermissionLevel.ASK, true),
 }
 
 /** Параметр инструмента (подмножество JSON Schema, понятное модели). */

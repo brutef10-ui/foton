@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- Claude Code в Termux: запуск команды `claude -p` и получение ответа. -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
     <!-- Список приложений для команды «открой …» (только с иконкой на рабочем столе). -->
     <queries>
@@ -16,6 +19,11 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="com.termux" />
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="com.viber.voip" />
     </queries>
 
     <application
@@ -92,5 +100,17 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Локальный ассистент: держит языковую модель в памяти, пока пользователь вводит команды" />
         </service>
+        <service
+            android:name=".service.ResearchService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Локальный ассистент: держит модель в памяти, пока идёт исследование по запросу пользователя" />
+        </service>
+
+        <receiver
+            android:name=".claude.ClaudeResultReceiver"
+            android:exported="false" />
     </application>
 </manifest>

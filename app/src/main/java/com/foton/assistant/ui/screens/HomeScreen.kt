@@ -91,6 +91,7 @@ fun HomeScreen(app: FotonApp, onNavigate: (Screen) -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(onClick = { onNavigate(Screen.MEMORY) }) { Text("Правила и память") }
                     OutlinedButton(onClick = { onNavigate(Screen.PERMISSIONS) }) { Text("Разрешения") }
+                    OutlinedButton(onClick = { onNavigate(Screen.RESEARCH) }) { Text("Исследования") }
                 }
             }
         }

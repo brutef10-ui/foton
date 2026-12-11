@@ -24,7 +24,7 @@ class WebLookup(private val timeoutMs: Int = 7000) {
 
     data class Article(val title: String, val text: String)
 
-    data class Video(val id: String, val title: String)
+    data class Video(val id: String, val title: String, val views: String = "", val channel: String = "")
 
     data class Found(val articles: List<Article>, val hits: List<Hit>, val errors: List<String>) {
         val isEmpty: Boolean get() = articles.isEmpty() && hits.isEmpty()
@@ -44,6 +44,25 @@ class WebLookup(private val timeoutMs: Int = 7000) {
             listOfNotNull(w.exceptionOrNull()?.let { "Википедия: ${it.message}" }, d.exceptionOrNull()?.let { "DuckDuckGo: ${it.message}" }),
         )
     }
+
+    /** Выдача поиска (DuckDuckGo) — для исследований. */
+    suspend fun search(query: String): List<Hit> {
+        val cyr = query.any { it in 'а'..'я' || it in 'А'..'Я' }
+        return safe { duckDuckGo(query, if (cyr) "ru-ru" else "wt-wt") }.getOrNull().orEmpty()
+    }
+
+    /** Основной текст страницы (без меню, скриптов и разметки), не длиннее [maxChars]. */
+    suspend fun fetchPage(url: String, maxChars: Int = 4000): String? =
+        safe { withContext(Dispatchers.IO) { extractText(request(url, null), maxChars) } }.getOrNull()?.takeIf { it.length > 200 }
+
+    /** Видео по теме: названия, просмотры, каналы (сигнал спроса для исследований). */
+    suspend fun youtubeSearch(query: String, limit: Int = 8): List<Video> =
+        safe {
+            withContext(Dispatchers.IO) {
+                val q = URLEncoder.encode(query, "UTF-8")
+                parseYouTubeList(request("https://www.youtube.com/results?search_query=$q&hl=ru", null, cookie = "CONSENT=YES+1"), limit)
+            }
+        }.getOrNull().orEmpty()
 
     /** Первое обычное видео по запросу: страница поиска YouTube, запасной путь — DuckDuckGo по youtube.com. */
     suspend fun firstYouTubeVideo(query: String): Video? {
@@ -130,6 +149,41 @@ class WebLookup(private val timeoutMs: Int = 7000) {
                 ?.let { runCatching { org.json.JSONArray("[\"$it\"]").getString(0) }.getOrDefault(it) }
                 .orEmpty()
             return Video(m.groupValues[1], title)
+        }
+
+        /** Список видео из ytInitialData: id, название, просмотры, канал. */
+        fun parseYouTubeList(html: String, limit: Int): List<Video> {
+            val out = ArrayList<Video>()
+            val starts = Regex(""""videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"""").findAll(html)
+            for (m in starts) {
+                val tail = html.substring(m.range.last, minOf(html.length, m.range.last + 6000))
+                fun field(re: String) = Regex(re).find(tail)?.groupValues?.get(1)
+                    ?.let { runCatching { org.json.JSONArray("[\"$it\"]").getString(0) }.getOrDefault(it) }.orEmpty()
+                val title = field(""""title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"""")
+                val views = field(""""viewCountText":\{"simpleText":"((?:[^"\\]|\\.)*)"""")
+                val channel = field(""""ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"""")
+                if (out.none { it.id == m.groupValues[1] }) out += Video(m.groupValues[1], title, views, channel)
+                if (out.size >= limit) break
+            }
+            return out
+        }
+
+        /** Читаемый текст страницы: абзацы длиннее 60 символов, без скриптов, стилей, меню. */
+        fun extractText(html: String, maxChars: Int): String {
+            var h = html
+            for (tag in listOf("script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form")) {
+                h = h.replace(Regex("<$tag\\b[^>]*>.*?</$tag>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+            }
+            h = h.replace(Regex("<(br|/p|/div|/li|/h[1-6]|/tr)[^>]*>", RegexOption.IGNORE_CASE), "\n")
+            val text = decodeEntities(h.replace(Regex("<[^>]+>"), " "))
+            val sb = StringBuilder()
+            for (line in text.lines()) {
+                val l = line.replace(Regex("\\s+"), " ").trim()
+                if (l.length < 60) continue
+                if (sb.length + l.length > maxChars) break
+                sb.append(l).append('\n')
+            }
+            return sb.toString().trim()
         }
 
         fun parseWikipedia(json: String): List<Article> {
